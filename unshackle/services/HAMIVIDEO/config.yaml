@@ -1,0 +1,28 @@
+# Config for the HAMIVIDEO service.
+# Access in code as self.config["endpoints"]["..."]; never hardcode URLs in code.
+# Device profile values come from the source service_hamivideo.py.
+
+endpoints:
+  authMemberQRToken: https://scc.ott.hinet.net/api/auth/authMemberQRToken.php
+  authMemberLogin: https://scc.ott.hinet.net/api/auth/authMemberLogin.php
+  refreshDeviceSession: https://scc.ott.hinet.net/api/auth/refreshDeviceSession.php
+  getContentURL: https://scc.ott.hinet.net/api/content_authorization/getContentURL.php
+  # QR-code short-link server (kept from the source service).
+  short_url_set: http://64.64.253.92:55443/api/short_url/set/
+  short_url_get: http://64.64.253.92:55443/api/short_url/get/
+  # Share page for get_titles (was hardcoded in code).
+  share_page: "https://hamivideo.hinet.net/product/{title_id}.do"
+
+# Referer sent when fetching the share page.
+referer: "https://hamivideo.hinet.net/"
+
+# Per-device client profiles (selected by the service, e.g. android_tv).
+client:
+  android_tv:
+    user_agent: "HamiVideo/3.1.49(AndroidTV 11;SHIELD Android TV) OKHTTP/3.12.2"
+    license_user_agent: "HamiVideo/3.1.49(AndroidTV 11;SHIELD Android TV) OKHTTP/3.12.2"
+    device_id: "e460035383cef6b4"
+    device_type_id: "4"
+    device_os: "androidtv_11"
+    device_vender: "NVIDIA"
+    device_nickname: "SHIELD Android TV"
