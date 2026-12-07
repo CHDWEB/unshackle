@@ -1,0 +1,35 @@
+# Config for the LINETV service.
+# Access in code as self.config["endpoints"]["..."]; never hardcode URLs in code.
+# Client values come from the source service_linetv.py. The app IDs are
+# public client constants from that source, not secrets: credentials come
+# from unshackle.yaml and cookies from Cookies/LINETV.txt.
+
+endpoints:
+  # Validates an existing accessToken (errors / "Token expired" = invalid).
+  watch_history: https://api.linetv.tw/user/watchHistory
+  # LINE OAuth authorize page; carries the serverside_field form values.
+  line_authorize: https://access.line.me/oauth2/v2.1/authorize
+  # LINE authn session id (cache-buster query added in code).
+  line_authn_session: https://access.line.me/oauth2/v2.1/authn/session
+  # LINE authn RSA key + session key (sessionId query added in code).
+  line_authn_keys: https://access.line.me/oauth2/v2.1/authn/keys/line
+  # LINE username/password authenticate; redirects back with ?code=...
+  line_authenticate: https://access.line.me/oauth2/v2.1/authenticate
+  # Exchanges the LINE code for LineTV access/refresh tokens.
+  exchange_tokens: https://www.linetv.tw/api/oauth/exchange_choco_tokens
+  # Share page for get_titles.
+  share_page: "https://www.linetv.tw/drama/{title_id}/eps/1"
+  # Playback info for one episode: sourceInfo with dash/hls + subtitles.
+  part: "https://www.linetv.tw/api/part/v2/{drama_id}/eps/{number}/part"
+  # HLS key registration call the source makes before fetching the m3u8.
+  dinosaur_keeper: https://www.linetv.tw/api/part/dinosaurKeeper
+
+client:
+  user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+  app_id: "062097f1b1f34e11e7f82aag22000aee"
+  chocomember_app_id: "86a6b258-ac30-4816-bc14-a31e514226d7"
+  country_code: "TW"
+  language_id: "zh"
+  version: "10.41.0"
+  line_client_id: "1619234471"
+  line_redirect_uri: "https://www.linetv.tw/login"
