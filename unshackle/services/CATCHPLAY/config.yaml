@@ -1,0 +1,61 @@
+# Config for the CATCHPLAY service.
+# Access in code as self.config["endpoints"]["..."]; never hardcode URLs in code.
+# Client header values come from the source service_catchplay.py.
+# No secrets belong in this file: credentials come from unshackle.yaml.
+
+endpoints:
+  # Username/password login; returns {"access_token": ...}.
+  login: https://www.catchplay.com/api/v2/oauth/login
+  # Validates a cached bearer token (200 = still valid).
+  me: https://sunapi.catchplay.com/me
+  # Starts playback; returns catchplayVideoId + playToken.
+  play: https://hp2-api.catchplay.com/me/play
+  # Playback info for one catchplayVideoId: videoUrl (MPD) + license.
+  media_info: "https://vcmsapi.catchplay.com/video/v3/mediaInfo/{video_id}"
+  # Share page for get_titles.
+  share_page: "https://www.catchplay.com/{region}/video/{title_id}"
+
+# Region used when the input is a bare program ID.
+default_region: tw
+
+client:
+  # User-Agent sent only on the login request, as in the source.
+  login_user_agent: "Dalvik/2.1.0 (Linux; U; Android 9; SHIELD Android TV Build/PPR1.180610.011)"
+
+  # First playback pass: Android TV profile, which the source uses to
+  # get the H.265 manifest. media_headers are merged over play_headers
+  # for the mediaInfo/MPD requests, mirroring the source's header
+  # updates on its shared session.
+  android_tv:
+    play_headers:
+      ASIAPLAY-DEVICE-VERSION: "3.0.46(387)"
+      ASIAPLAY-DEVICE-TYPE: "TV_STB_CATCHPLAY_Common"
+      ASIAPLAY-DEVICE-MODEL: "SHIELD_Android_TV"
+      Accept-Language: "zh-TW"
+      Accept: "application/json"
+      Content-Type: "application/json;charset=utf-8"
+    media_headers:
+      ASIAPLAY-APP-VERSION: "3.0"
+      ASIAPLAY-PLATFORM: "bigscreen"
+      ASIAPLAY-OS-VERSION: "28"
+      ASIAPLAY-DEVICE-MODEL: "SHIELD Android TV"
+      ASIAPLAY-OS-TYPE: "app"
+      ASIAPLAY-DEVICE-TYPE: "android"
+
+  # Second playback pass: web profile, which the source uses to get
+  # the H.264 manifest.
+  web:
+    play_headers:
+      ASIAPLAY-DEVICE-VERSION: "3.0.79.3352"
+      ASIAPLAY-DEVICE-TYPE: "WEB_PC"
+      ASIAPLAY-DEVICE-MODEL: "WINDOW"
+      Accept-Language: "zh-TW"
+      Accept: "application/json, text/plain, */*"
+      Content-Type: "application/json"
+    media_headers:
+      ASIAPLAY-APP-VERSION: "3.0"
+      ASIAPLAY-PLATFORM: "desktop"
+      ASIAPLAY-OS-VERSION: "120.0.0"
+      ASIAPLAY-DEVICE-MODEL: "windows"
+      ASIAPLAY-OS-TYPE: "chrome"
+      ASIAPLAY-DEVICE-TYPE: "web"
