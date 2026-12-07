@@ -503,10 +503,33 @@ class HAMIVIDEO(Service):
         return Language.get("eng")
 
     def _get_language(self, name: str) -> Language:
-        """A Language for `name`, or eng when the name is unknown."""
+        """A Language for `name`, or eng when the name is unknown.
+
+        The share page gives Chinese names (e.g. 韓語), which
+        langcodes cannot parse as tags, so map the common ones first.
+        """
+        mapped = {
+            "韓語": "kor",
+            "韩语": "kor",
+            "日語": "jpn",
+            "日语": "jpn",
+            "英語": "eng",
+            "英语": "eng",
+            "國語": "zho",
+            "国语": "zho",
+            "華語": "zho",
+            "华语": "zho",
+            "中文": "zho",
+            "粵語": "yue",
+            "粤语": "yue",
+            "台語": "nan",
+            "台语": "nan",
+            "泰語": "tha",
+            "泰语": "tha",
+        }.get(name.strip(), name)
         try:
-            language = Language.get(name)
-        except LookupError:
+            language = Language.get(mapped)
+        except (LookupError, ValueError):
             language = None
         if language is not None and language.is_valid():
             return language
