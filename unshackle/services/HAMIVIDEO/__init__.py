@@ -39,7 +39,7 @@ class HAMIVIDEO(Service):
     """
 
     # ALIASES: extra CLI tags that resolve to this service (e.g. `dl HAMIVIDEO ...`).
-    ALIASES = ("HAMIVIDEO",)
+    ALIASES = ("HamiVideo", "HAMIVIDEO", "hami")
     # GEOFENCE: regions required; the framework warns/blocks if proxy region mismatches.
     GEOFENCE = ("TW",)
     # TITLE_RE: named groups (?P<...>) parsed in get_titles(). Accepts URL or bare id.
