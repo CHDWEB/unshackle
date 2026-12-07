@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import time
 from http.cookiejar import CookieJar
 from typing import Any
+from urllib.parse import quote
 
 import click
 import requests
+import segno
 from langcodes import Language
 from lxml import html as lxml_html
 
@@ -23,6 +26,13 @@ from unshackle.core.tracks import Chapters, Tracks
 def _has_class(cls: str) -> str:
     """XPath predicate matching one token of an element's class attribute."""
     return f"contains(concat(' ', normalize-space(@class), ' '), ' {cls} ')"
+
+
+def _terminal_qr(content: str) -> str:
+    """Render *content* as a compact QR code for the terminal, locally."""
+    out = io.StringIO()
+    segno.make(content, error="m").terminal(out=out, compact=True)
+    return out.getvalue().rstrip("\n")
 
 
 class HAMIVIDEO(Service):
@@ -133,15 +143,16 @@ class HAMIVIDEO(Service):
             raise OSError(response.get("returnMessage", "QR token request failed"))
         qr_token = response["qrtokenInfo"]["qrtoken"]
         expire_time = response["qrtokenInfo"]["expireTime"]
-        # The QR token is long; the short-link server turns it into a
-        # short URL the user can open and scan within 8 minutes.
-        short_url = self.session.get(
-            url=self.config["endpoints"]["short_url_set"] + qr_token.encode().hex()
-        ).json()["url"]
-        short_url = self.config["endpoints"]["short_url_get"] + short_url
+        # The QR code encodes Hami's own TV-login URL. Generate it
+        # locally in the terminal; no short-link server is involved,
+        # so the token never leaves this machine except to Hami.
+        login_url = self.config["endpoints"]["tv_login"].format(
+            qr_token=quote(qr_token, safe="")
+        )
+        print(_terminal_qr(login_url))
         return self.wait_for_approval(
-            "Scan the QR code with the Hami Video app, or open "
-            f"{short_url} (expires "
+            "Scan the QR code above with the Hami Video app, or open "
+            f"{login_url} (expires "
             f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(expire_time + 3600 * 8))})",
             check=lambda: self.poll_scan_login(qr_token),
             timeout=480,

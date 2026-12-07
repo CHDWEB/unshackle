@@ -44,16 +44,11 @@ def _qr_token_response():
 
 
 def _register_login_flow(responses_mock):
-    """Register the three mocked calls a full QR login makes."""
+    """Register the two mocked calls a full QR login makes."""
     responses_mock.add(
         responses_mock.POST,
         "https://scc.ott.hinet.net/api/auth/authMemberQRToken.php",
         json=_qr_token_response(),
-    )
-    responses_mock.add(
-        responses_mock.GET,
-        "http://64.64.253.92:55443/api/short_url/set/" + b"QRTOKEN123".hex(),
-        json={"url": "abc123"},
     )
     responses_mock.add(
         responses_mock.POST,
@@ -87,13 +82,17 @@ def test_title_re_parses_share_url_and_bare_id():
     assert match.group("title_id") == "246796"
 
 
-def test_scan_login_posts_qr_token_request(responses_mock):
+def test_scan_login_posts_qr_token_request(responses_mock, capsys):
     service = _make_service()
     _register_login_flow(responses_mock)
 
     result = service.scan_login()
 
     assert result == {"session_id": "sess-1", "serial_no": "serial-1"}
+    # The QR code is generated locally in the terminal; no short-link
+    # server call is made.
+    assert "█" in capsys.readouterr().out
+    assert all("64.64.253.92" not in call.request.url for call in responses_mock.calls)
 
     qr_call = responses_mock.calls[0]
     assert qr_call.request.url == (
@@ -112,12 +111,7 @@ def test_scan_login_posts_qr_token_request(responses_mock):
     ).hexdigest()
     assert body["chsm"] == expected_chsm
 
-    short_call = responses_mock.calls[1]
-    assert short_call.request.url == (
-        "http://64.64.253.92:55443/api/short_url/set/" + b"QRTOKEN123".hex()
-    )
-
-    login_call = responses_mock.calls[2]
+    login_call = responses_mock.calls[1]
     login_body = _form_body(login_call)
     assert login_body["login_method"] == "7"
     assert login_body["otpw"] == "QRTOKEN123"
@@ -165,11 +159,11 @@ def test_authenticate_scans_when_no_cache_then_reuses_cache(responses_mock):
     service.authenticate()
     assert service.session_id == "sess-1"
     assert service.serial_no == "serial-1"
-    assert len(responses_mock.calls) == 3
+    assert len(responses_mock.calls) == 2
 
     service.authenticate()
     assert service.session_id == "sess-1"
-    assert len(responses_mock.calls) == 3  # second call made no HTTP requests
+    assert len(responses_mock.calls) == 2  # second call made no HTTP requests
 
 
 def test_wait_for_approval_times_out():
@@ -192,11 +186,6 @@ def test_poll_transient_error_does_not_abort_login(responses_mock, monkeypatch):
         responses_mock.POST,
         "https://scc.ott.hinet.net/api/auth/authMemberQRToken.php",
         json=_qr_token_response(),
-    )
-    responses_mock.add(
-        responses_mock.GET,
-        "http://64.64.253.92:55443/api/short_url/set/" + b"QRTOKEN123".hex(),
-        json={"url": "abc123"},
     )
     state = {"calls": 0}
 

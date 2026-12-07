@@ -49,6 +49,7 @@ dependencies = [
     "rich>=13.7.1,<15",
     "rlaphoenix.m3u8>=3.4.0,<4",
     "ruamel.yaml>=0.18.6,<0.19",
+    "segno>=1.6,<2",
     "sortedcontainers>=2.4.0,<3",
     "subtitle-filter>=1.4.9,<2",
     "Unidecode>=1.3.8,<2",
