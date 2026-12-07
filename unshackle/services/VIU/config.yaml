@@ -1,0 +1,29 @@
+# Config for the VIU service.
+# Access in code as self.config["endpoints"]["..."]; never hardcode URLs in code.
+# Values come from the source service_viu.py. No secrets belong in this
+# file: Viu guest auth needs no credential.
+
+endpoints:
+  # Region config for the guest-token request (carrier id, country code).
+  config: https://api-gateway-global.viu.com/api/config
+  # Guest/device token; returns {"status": 1, "token": ...}.
+  auth_token: https://api-gateway-global.viu.com/api/auth/token
+  # Mobile API: product-list (episodes) and detail (subtitles) via "r".
+  mobile: https://api-gateway-global.viu.com/api/mobile
+  # Playback distribution; returns data.stream.airplayurl playlists.
+  distribute: https://api-gateway-global.viu.com/api/playback/distribute
+  # Share page for get_titles; region/language come from the input URL.
+  share_page: "https://www.viu.com/ott/{region}/{language}/vod/{title_id}"
+  # Region landing page fetched before the share page, as in the source.
+  landing_page: "https://www.viu.com/ott/{region}"
+
+# Used when the input is a bare product ID (source example is Hong Kong).
+default_region: hk
+default_language: zh
+
+client:
+  # appVersion sent in the guest-token request body, as in the source.
+  app_version: "4.3.0"
+  # user_level titles are distributed in chunks of this many seconds;
+  # the chunk playlists are merged locally into one media playlist.
+  chunk_seconds: 180
