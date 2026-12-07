@@ -83,6 +83,8 @@ class HAMIVIDEO(Service):
         # Set by authenticate(): the Hami Video device session.
         self.session_id: str | None = None
         self.serial_no: str | None = None
+        # Last QR-poll message logged, to avoid repeating it every 5 s.
+        self._scan_poll_message: str | None = None
 
         if self.config is None:
             raise OSError("config.yaml is missing for this service.")
@@ -153,7 +155,7 @@ class HAMIVIDEO(Service):
         return self.wait_for_approval(
             "Scan the QR code above with the Hami Video app, or open "
             f"{login_url} (expires "
-            f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(expire_time + 3600 * 8))})",
+            f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(expire_time))})",
             check=lambda: self.poll_scan_login(qr_token),
             timeout=480,
             interval=5,
@@ -195,13 +197,13 @@ class HAMIVIDEO(Service):
             self.log.warning(" ! Scan poll failed (transient) - retrying")
             return None
         if response["returnCode"] != "1":
-            # Log the server's message on every failed poll: without it
-            # a failed/expired scan burns the full 480 s with zero
-            # feedback, and the real failure wording stays unknown.
-            self.log.warning(
-                " ! Scan not approved yet: "
-                + str(response.get("returnMessage", "unknown"))
-            )
+            # Log the server's message when it changes: the pending
+            # wording repeats every poll, so logging it each time
+            # would spam the terminal for the full 480 s.
+            message = str(response.get("returnMessage", "unknown"))
+            if message != self._scan_poll_message:
+                self._scan_poll_message = message
+                self.log.warning(" ! Scan not approved yet: " + message)
             return None
         return {
             "session_id": response["sessionId"],
