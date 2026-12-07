@@ -41,7 +41,7 @@ def _open_qr_image(content: str) -> pathlib.Path:
         prefix="hamivideo-login-", suffix=".png", delete=False
     ) as handle:
         qr_path = pathlib.Path(handle.name)
-    segno.make(content, error="m").save(qr_path, kind="png", scale=8, border=4)
+    segno.make(content, error="m").save(str(qr_path), kind="png", scale=8, border=4)
     webbrowser.open(qr_path.as_uri())
     return qr_path
 
