@@ -17,7 +17,7 @@ from unshackle.core.credential import Credential
 from unshackle.core.manifests import DASH, HLS
 from unshackle.core.service import Service
 from unshackle.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
-from unshackle.core.tracks import Tracks
+from unshackle.core.tracks import Chapters, Tracks
 
 
 def _has_class(cls: str) -> str:
@@ -146,7 +146,6 @@ class HAMIVIDEO(Service):
             check=lambda: self.poll_scan_login(qr_token),
             timeout=480,
             interval=5,
-            qr=short_url,
         )
 
     def poll_scan_login(self, qr_token: str) -> dict[str, Any] | None:
@@ -309,6 +308,10 @@ class HAMIVIDEO(Service):
         self.log.error("服务器返回错误信息：未知的视频地址：" + media_url)
         self.log.error(json.dumps(response, indent=4, ensure_ascii=False))
         raise OSError(f"未知的视频地址：{media_url}")
+
+    def get_chapters(self, title: Title_T) -> Chapters:
+        """Return no chapters; Hami Video does not expose chapter markers."""
+        return Chapters()
 
     def get_widevine_license(
         self, *, challenge: bytes, title: Title_T, track: AnyTrack
