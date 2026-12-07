@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import functools
 import ipaddress
 import itertools
@@ -21,7 +22,8 @@ import socket
 import ssl
 import struct
 import threading
-from typing import Any, Optional
+from collections.abc import Callable, Coroutine
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import aiohttp
@@ -36,7 +38,7 @@ PROXY_TIMEOUT = 10
 HOSTNAME = re.compile(r"[A-Za-z0-9_-]{1,63}(\.[A-Za-z0-9_-]{1,63})*\.?")
 
 OPEN, OK, DATA, CLOSE = range(4)
-HEADER = struct.Struct("!IB")
+HEADER = struct.Struct("!IB")  # stream id, frame kind
 HEARTBEAT = 20
 GRACE = 60
 RELINK_WAIT = 10
@@ -46,18 +48,18 @@ LOCAL_NETWORKS = tuple(
     for n in (
         "0.0.0.0/8",
         "10.0.0.0/8",
-        "100.64.0.0/10",
+        "100.64.0.0/10",  # CGNAT, also tailnets
         "127.0.0.0/8",
         "169.254.0.0/16",
         "172.16.0.0/12",
-        "192.0.0.0/29",
-        "192.0.0.9/32",
+        "192.0.0.0/29",  # DS-Lite endpoints on the user's router
+        "192.0.0.9/32",  # port-control and TURN anycast, answered by the user's ISP or router
         "192.0.0.10/32",
         "192.168.0.0/16",
         "224.0.0.0/4",
         "255.255.255.255/32",
-        "::/96",
-        "::ffff:0:0:0/96",
+        "::/96",  # also IPv4-compatible addresses, which some stacks route to the embedded IPv4
+        "::ffff:0:0:0/96",  # IPv4-translated
         "fc00::/7",
         "fe80::/10",
         "fec0::/10",
@@ -65,6 +67,7 @@ LOCAL_NETWORKS = tuple(
     )
 )
 NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+# is_global counts these as global before Python 3.11.10; drop once requires-python is >=3.11.10
 NOT_GLOBAL = (ipaddress.ip_network("192.0.0.0/24"), ipaddress.ip_network("2002::/16"))
 MAX_TUNNELS = 4
 MAX_STREAMS = 256
@@ -79,8 +82,8 @@ def frame(sid: int, kind: int, data: bytes = b"") -> bytes:
     return HEADER.pack(sid, kind) + data
 
 
-def new_queue() -> asyncio.Queue[Optional[bytes]]:
-    return asyncio.Queue(maxsize=BACKLOG + 1)
+def new_queue() -> asyncio.Queue[bytes | None]:
+    return asyncio.Queue(maxsize=BACKLOG + 1)  # the extra slot always takes the end marker
 
 
 class Link:
@@ -89,7 +92,7 @@ class Link:
     def __init__(self, ws: Any) -> None:
         self.ws = ws
         self.lock = asyncio.Lock()
-        self.streams: dict[int, asyncio.Queue[Optional[bytes]]] = {}
+        self.streams: dict[int, asyncio.Queue[bytes | None]] = {}
 
     async def send(self, sid: int, kind: int, data: bytes = b"") -> None:
         async with self.lock:
@@ -103,9 +106,9 @@ class Link:
         except (ConnectionError, RuntimeError):
             pass
         finally:
-            await self.close_stream(sid)
+            await self.close_stream(sid)  # the peer does not echo CLOSE, so this also ends our drain
 
-    async def drain(self, q: asyncio.Queue[Optional[bytes]], writer: asyncio.StreamWriter) -> None:
+    async def drain(self, q: asyncio.Queue[bytes | None], writer: asyncio.StreamWriter) -> None:
         """Copy the bytes that the peer sends for one connection into a socket, then close the socket."""
         try:
             while (chunk := await q.get()) is not None:
@@ -143,29 +146,29 @@ class Link:
             self.end(sid)
 
     async def relay(
-        self, sid: int, q: asyncio.Queue[Optional[bytes]], reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        self, sid: int, q: asyncio.Queue[bytes | None], reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         await asyncio.gather(self.pump(sid, reader), self.drain(q, writer))
 
 
-TUNNELS: dict[str, "Tunnel"] = {}
+TUNNELS: dict[str, Tunnel] = {}
 
 
 class Tunnel:
     """The server side of one client's tunnel: a loopback SOCKS5 listener and the client's current link."""
 
-    def __init__(self, owner: Optional[str], client: Optional[str] = None) -> None:
+    def __init__(self, owner: str | None, client: str | None = None) -> None:
         self.id = secrets.token_urlsafe(16)
         self.secret = secrets.token_urlsafe(24)
         self.owner = owner
         self.client = client
-        self.link: Optional[Link] = None
+        self.link: Link | None = None
         self.pending: dict[int, asyncio.Future[bool]] = {}
         self.sids = itertools.count(1)
-        self.listener: Optional[asyncio.Server] = None
-        self.expiry: Optional[asyncio.TimerHandle] = None
+        self.listener: asyncio.Server | None = None
+        self.expiry: asyncio.TimerHandle | None = None
         self.linked = asyncio.Event()
-        self.closing: Optional[asyncio.Task[None]] = None
+        self.closing: asyncio.Task[None] | None = None
 
     @property
     def port(self) -> int:
@@ -174,6 +177,7 @@ class Tunnel:
 
     @property
     def proxy_uri(self) -> str:
+        # without credentials, another API key could use this port as a raw socks5h://127.0.0.1 proxy
         return f"socks5h://{self.id}:{self.secret}@127.0.0.1:{self.port}"
 
     async def start(self) -> None:
@@ -214,12 +218,12 @@ class Tunnel:
                 fut.set_result(False)
             link.end(sid)
 
-    async def wait_link(self) -> Optional[Link]:
+    async def wait_link(self) -> Link | None:
         """The current link, waiting ``RELINK_WAIT`` seconds for a dropped one to come back."""
         if not self.link:
             try:
                 await asyncio.wait_for(self.linked.wait(), RELINK_WAIT)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
         return self.link
 
@@ -256,13 +260,13 @@ class Tunnel:
             elif address_type == 3:
                 host = (await reader.readexactly((await reader.readexactly(1))[0])).decode()
             else:
-                return refuse(reply(8))
+                return refuse(reply(8))  # address type not supported
             port = await reader.readexactly(2)
         except (asyncio.IncompleteReadError, ConnectionError, UnicodeDecodeError):
             writer.close()
             return
         if command != 1:
-            return refuse(reply(7))
+            return refuse(reply(7))  # command not supported
         link = await self.wait_link()
         if not link:
             return refuse(reply(5))
@@ -273,12 +277,12 @@ class Tunnel:
         try:
             await link.send(sid, OPEN, port + host.encode())
             ok = await asyncio.wait_for(fut, OPEN_TIMEOUT)
-        except (asyncio.TimeoutError, asyncio.CancelledError, ConnectionError, RuntimeError):
+        except (TimeoutError, asyncio.CancelledError, ConnectionError, RuntimeError):
             pass
         if not ok:
             self.pending.pop(sid, None)
-            await link.close_stream(sid)
-            return refuse(reply(5))
+            await link.close_stream(sid)  # a client still dialling would relay into a dead stream
+            return refuse(reply(5))  # connection refused
         writer.write(reply(0))
         await link.relay(sid, q, reader, writer)
 
@@ -306,10 +310,10 @@ class Tunnel:
                     self.expiry = asyncio.get_running_loop().call_later(GRACE, self.expire)
 
     def expire(self) -> None:
-        self.closing = asyncio.ensure_future(self.close())
+        self.closing = asyncio.ensure_future(self.close())  # held, so the loop cannot drop the task
 
 
-def tunnel_proxy(tunnel_id: str, owner: Optional[str]) -> Optional[str]:
+def tunnel_proxy(tunnel_id: str, owner: str | None) -> str | None:
     """The loopback proxy URI for the tunnel ``tunnel_id`` that the caller owns, or None."""
     tunnel = TUNNELS.get(tunnel_id)
     return tunnel.proxy_uri if tunnel and tunnel.owner == owner else None
@@ -320,7 +324,7 @@ async def close_tunnels(_: web.Application) -> None:
         await tunnel.close()
 
 
-def parse_ip(address: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+def parse_ip(address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         return ipaddress.ip_address(address.partition("%")[0])
     except ValueError:
@@ -371,7 +375,7 @@ async def connect_public(host: str, port: int) -> tuple[asyncio.StreamReader, as
     for address in addresses:
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(address, port), 10)
-        except (OSError, asyncio.TimeoutError) as e:
+        except (TimeoutError, OSError) as e:
             error = OSError(str(e))
             continue
         if not dialled_itself(writer):
@@ -406,7 +410,7 @@ async def check_proxied_target(host: str, port: int) -> None:
         infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError):
         if is_ip_literal(host):
-            raise PermissionError(f"{host} is not a public address")
+            raise PermissionError(f"{host} is not a public address") from None
         return
     allowed_addresses(host, [str(info[4][0]) for info in infos])
 
@@ -486,14 +490,14 @@ async def socks5_handshake(
     await reader.readexactly(length + 2)
 
 
-def parse_retry_after(value: Optional[str]) -> Optional[int]:
+def parse_retry_after(value: str | None) -> int | None:
     """Whole seconds, at least 1, from a delay-seconds Retry-After; None for an absent, HTTP-date or malformed one."""
     if not value or len(value) > 9 or not (value.isascii() and value.isdigit()):
         return None
     return max(1, int(value))
 
 
-def retry_after(e: aiohttp.WSServerHandshakeError) -> Optional[int]:
+def retry_after(e: aiohttp.WSServerHandshakeError) -> int | None:
     """The Retry-After seconds of a rate-limit refusal, or None for any other refusal."""
     return parse_retry_after(CIMultiDict(e.headers or {}).get("Retry-After")) if e.status == 429 else None
 
@@ -507,42 +511,66 @@ def refusal(e: aiohttp.WSServerHandshakeError) -> str:
     return "HTTP 429, the API key already has the maximum number of tunnels open"
 
 
+def run_loop(main: Callable[[], Coroutine[Any, Any, None]]) -> None:
+    """Run ``main()`` on an event loop of its own, for a daemon thread that an atexit handler stops.
+
+    Python 3.12.0 to 3.12.2 refuse a new thread from the start of interpreter shutdown, and asyncio.run starts one to
+    shut its default executor down; loop.close shuts the executor down without one.
+    """
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(main())
+    finally:
+        left = asyncio.all_tasks(loop)
+        for task in left:
+            task.cancel()
+        if left:
+            loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
 class TunnelClient:
     """The client side: a background thread that keeps the tunnel's WebSocket open and dials for the server."""
 
-    def __init__(self, server_url: str, headers: dict[str, str], proxy: Optional[str] = None) -> None:
+    def __init__(self, server_url: str, headers: dict[str, str], proxy: str | None = None) -> None:
         self.url = server_url.rstrip("/") + ROUTE
         self.headers = headers
         self.proxy = proxy
         self.proxy_failed = False
-        self.id: Optional[str] = None
-        self.error: Optional[BaseException] = None
-        self.retry_after: Optional[int] = None
+        self.id: str | None = None
+        self.error: BaseException | None = None
+        self.retry_after: int | None = None
         self.at_limit = False
         self.lost = False
         self.ready = threading.Event()
         self.relays: set[asyncio.Task[None]] = set()
         self.refused: set[str] = set()
-        self.thread = threading.Thread(target=lambda: asyncio.run(self.run()), name="tunnel", daemon=True)
-        self.loop: Optional[asyncio.AbstractEventLoop] = None
-        self.task: Optional[asyncio.Task[None]] = None
+        self.thread = threading.Thread(target=run_loop, args=(self.run,), name="tunnel", daemon=True)
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.task: asyncio.Task[None] | None = None
+        self.stopped = False
 
     def start(self, timeout: float = 20) -> str:
         """Open the tunnel and return its id."""
         self.thread.start()
         if not self.ready.wait(timeout) or not self.id:
-            self.stop()
+            self.stop()  # or the thread opens the tunnel later and nobody uses it
             raise ConnectionError(str(self.error or "timed out"))
         return self.id
 
     def stop(self) -> None:
         """Close the tunnel and wait for its connections to end, so none is left pending at exit."""
+        self.stopped = True
         if self.loop and self.task and self.thread.is_alive():
-            self.loop.call_soon_threadsafe(self.task.cancel)
+            with contextlib.suppress(RuntimeError):  # the loop closes before its thread ends
+                self.loop.call_soon_threadsafe(self.task.cancel)
             self.thread.join(5)
 
     async def run(self) -> None:
         self.loop, self.task = asyncio.get_running_loop(), asyncio.current_task()
+        if self.stopped:
+            return
         try:
             await self.connect()
         except asyncio.CancelledError:
@@ -568,13 +596,14 @@ class TunnelClient:
                     self.error = ConnectionError(refusal(e))
                     self.retry_after = retry_after(e)
                     self.at_limit = e.status == 429 and self.retry_after is None
+                    # a 404 means the tunnel expired or the server has no tunnel route; a 5xx is a proxy in between
                     if not self.id or e.status < 500:
                         if self.id:
                             self.lost = True
                             log.warning(f"The server closed the tunnel (HTTP {e.status}), so its requests now fail")
                         self.ready.set()
                         return
-                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError) as e:
+                except (TimeoutError, aiohttp.ClientError, ValueError, KeyError, TypeError) as e:
                     self.error = e
                     if not self.id:
                         self.ready.set()
@@ -612,19 +641,19 @@ class TunnelClient:
                 connect_proxied(self.proxy, host, port) if self.proxy else connect_public(host, port)
             )
         except PermissionError as e:
-            if host not in self.refused:
+            if host not in self.refused:  # the server retries, so warn once per host
                 self.refused.add(host)
                 log.warning(f"Tunnel refused {e}")
             await link.close_stream(sid)
             return
-        except (OSError, ValueError, asyncio.TimeoutError) as e:
+        except (TimeoutError, OSError, ValueError) as e:  # the idna codec raises ValueError on a bad hostname
             if self.proxy and not self.proxy_failed:
                 self.proxy_failed = True
                 log.warning(f"Tunnel dial through the proxy failed: {str(e) or 'timed out'}")
             log.debug(f"Tunnel dial to {host}:{port} failed: {e}")
             await link.close_stream(sid)
             return
-        if (q := link.streams.get(sid)) is None:
+        if (q := link.streams.get(sid)) is None:  # the server gave up while we dialled
             writer.close()
             return
         await link.send(sid, OK)

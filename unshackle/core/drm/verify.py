@@ -1,15 +1,16 @@
 import logging
 import os
 import struct
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, NamedTuple, Optional
+from typing import Any, BinaryIO, NamedTuple
 from uuid import UUID
 
 from unshackle.core.config import config
 
 log = logging.getLogger(__name__)
 
-DECRYPT_HOOK: Optional[Callable[..., None]] = None
+DECRYPT_HOOK: Callable[..., None] | None = None
 
 CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"mvex", b"moof", b"traf", b"sinf", b"schi"}
 PIFF_TENC = bytes.fromhex("8974dbce7be74c5184f97148f9882554")
@@ -18,25 +19,27 @@ PIFF_SENC = bytes.fromhex("a2394f525a9b4f14a2446c427c648df4")
 TENC = {b"tenc", b"uuid" + PIFF_TENC}
 ENCRYPTED_ENTRY = (b"enc", b"drm")
 SENC = {b"senc", b"uuid" + PIFF_SENC}
+# the fixed sample entry fields before the child boxes: visual; sound v0 (and ISO v1), QuickTime sound v1 and v2
 ENTRY_FIELDS = {b"encv": (78,), b"enca": (28, 44, 64)}
 
 Seig = tuple[bool, UUID]
-Fragment = tuple[int, int, int, set[UUID]]
+Fragment = tuple[int, int, int, set[UUID]]  # track, decode time, duration, KIDs
 
 
 class KidMap(NamedTuple):
     """The fragment windows of each KID in a fragmented MP4."""
 
-    windows: dict[UUID, list[tuple[float, float]]]
-    video: bool
+    windows: dict[UUID, list[tuple[float, float]]]  # KID -> (start, end) seconds of its first, middle and last fragment
+    video: bool  # the encrypted track is video
 
 
 def decrypt_track(
     drm: Any,
     path: Path,
-    licence: Optional[Callable] = None,
-    track_kid: Optional[UUID] = None,
+    licence: Callable | None = None,
+    track_kid: UUID | None = None,
     decrypt: bool = True,
+    track: Any = None,
 ) -> None:
     """Decrypt ``path`` with ``drm`` through the installed hook, or directly when there is none.
 
@@ -44,12 +47,12 @@ def decrypt_track(
     then only checks the result, because there is no ciphertext left to retry with.
     """
     if DECRYPT_HOOK:
-        DECRYPT_HOOK(drm, path, licence, track_kid, decrypt)
+        DECRYPT_HOOK(drm, path, licence, track_kid, decrypt, track=track)
     elif decrypt:
         drm.decrypt(path)
 
 
-def children(data: bytes, start: int = 0, end: Optional[int] = None) -> Iterator[tuple[bytes, int, int]]:
+def children(data: bytes, start: int = 0, end: int | None = None) -> Iterator[tuple[bytes, int, int]]:
     """Yield (type, body start, box end) for each box in ``data[start:end]``."""
     end = len(data) if end is None else end
     while start + 8 <= end:
@@ -67,7 +70,7 @@ def children(data: bytes, start: int = 0, end: Optional[int] = None) -> Iterator
         start += size
 
 
-def walk(data: bytes, start: int = 0, end: Optional[int] = None) -> Iterator[tuple[bytes, int, int]]:
+def walk(data: bytes, start: int = 0, end: int | None = None) -> Iterator[tuple[bytes, int, int]]:
     """Yield every box below ``data[start:end]``, descending into the container boxes."""
     for kind, body, box_end in children(data, start, end):
         yield kind, body, box_end
@@ -75,7 +78,7 @@ def walk(data: bytes, start: int = 0, end: Optional[int] = None) -> Iterator[tup
             yield from walk(data, body, box_end)
 
 
-def seig_entries(data: bytes, body: int) -> Optional[list[Seig]]:
+def seig_entries(data: bytes, body: int) -> list[Seig] | None:
     """Parse an ``sgpd`` box. Returns its seig entries as (protected, KID), or None for another grouping."""
     version = data[body]
     if data[body + 4 : body + 8] != b"seig":
@@ -85,7 +88,7 @@ def seig_entries(data: bytes, body: int) -> Optional[list[Seig]]:
         default_length = struct.unpack_from(">I", data, pos)[0]
         pos += 4
     if version >= 2:
-        pos += 4
+        pos += 4  # default_group_description_index
     count = struct.unpack_from(">I", data, pos)[0]
     pos += 4
     entries = []
@@ -96,13 +99,14 @@ def seig_entries(data: bytes, body: int) -> Optional[list[Seig]]:
             pos += 4
         protected, iv_size = data[pos + 2], data[pos + 3]
         if version == 0:
+            # version 0 gives no entry length; a constant IV follows the KID when samples carry no IV
             length = 20 + (1 + data[pos + 20] if protected and not iv_size else 0)
         entries.append((bool(protected), UUID(bytes=data[pos + 4 : pos + 20])))
         pos += length
     return entries
 
 
-def sbgp_runs(data: bytes, body: int) -> Optional[list[tuple[int, int]]]:
+def sbgp_runs(data: bytes, body: int) -> list[tuple[int, int]] | None:
     """Parse an ``sbgp`` box. Returns its seig runs as (sample count, group index), or None for another grouping."""
     version = data[body]
     if data[body + 4 : body + 8] != b"seig":
@@ -112,10 +116,10 @@ def sbgp_runs(data: bytes, body: int) -> Optional[list[tuple[int, int]]]:
     if count * 8 > len(data) - pos - 4:
         raise ValueError("sbgp entry count is larger than the box")
     runs = struct.unpack_from(f">{count * 2}I", data, pos + 4)
-    return list(zip(runs[::2], runs[1::2]))
+    return list(zip(runs[::2], runs[1::2], strict=True))
 
 
-def entry_kid(data: bytes, kind: bytes, entry: int, end: int) -> Optional[UUID]:
+def entry_kid(data: bytes, kind: bytes, entry: int, end: int) -> UUID | None:
     """Return the default KID of an encrypted sample entry, or None for a clear one."""
     for fields in ENTRY_FIELDS.get(kind, ()):
         boxes = list(walk(data, entry + fields, end))
@@ -123,12 +127,13 @@ def entry_kid(data: bytes, kind: bytes, entry: int, end: int) -> Optional[UUID]:
             continue
         for box_kind, body, _ in boxes:
             if box_kind in TENC:
+                # CENC isProtected and the last byte of the PIFF AlgorithmID share this offset; both are 0 for clear
                 return UUID(bytes=data[body + 8 : body + 24]) if data[body + 6] else None
         return None
     return None
 
 
-def sample_entries(data: bytes, body: int, end: int) -> tuple[list[Optional[UUID]], bool]:
+def sample_entries(data: bytes, body: int, end: int) -> tuple[list[UUID | None], bool]:
     """Parse an ``stsd`` box. Returns the default KID of each sample entry (None for a clear one), and
     whether any entry is encrypted."""
     found = list(children(data, body + 8, end))
@@ -144,12 +149,12 @@ def has_encrypted_entry(moov: bytes) -> bool:
     )
 
 
-def read_top_level_box(path: Path, box_type: bytes) -> Optional[bytes]:
+def read_top_level_box(path: Path, box_type: bytes) -> bytes | None:
     """Read a single top-level box from an MP4 file.
 
     This function walks only the box headers, so the wanted box is the only payload it reads into memory.
-    Returns None if the file has no such top-level box, or if a box header is truncated or declares an
-    impossible size.
+    Returns None if the file has no such top-level box, or if a box header is truncated or declares a size
+    below 8 or past the end of the file.
     """
     file_size = path.stat().st_size
     with path.open("rb") as f:
@@ -166,7 +171,7 @@ def read_top_level_box(path: Path, box_type: bytes) -> Optional[bytes]:
                 size = int.from_bytes(large, "big")
             elif size == 0:
                 size = file_size - start
-            if size < 8:
+            if size < 8 or start + size > file_size:
                 return None
             if header[4:8] == box_type:
                 f.seek(start)
@@ -191,7 +196,7 @@ def has_encrypted_sample_entry(path: Path) -> bool:
         return False
 
 
-def kidless_kid(data: bytes, kind: bytes, entry: int, end: int) -> Optional[UUID]:
+def kidless_kid(data: bytes, kind: bytes, entry: int, end: int) -> UUID | None:
     """Return the KID of an encrypted sample entry whose first sinf holds no CENC tenc (a PIFF sinf, say)."""
     for fields in ENTRY_FIELDS.get(kind, ()):
         sinfs = [(body, box_end) for box, body, box_end in children(data, entry + fields, end) if box == b"sinf"]
@@ -220,7 +225,7 @@ def kidless_track_kids(data: bytes) -> dict[int, UUID]:
     return kids
 
 
-def find_child_box(buf: bytes, box_type: bytes) -> Optional[bytes]:
+def find_child_box(buf: bytes, box_type: bytes) -> bytes | None:
     """Return the first box of the given type nested anywhere in buf, header included."""
     i = buf.find(box_type, 4)
     while i != -1:
@@ -239,14 +244,30 @@ def has_second_view(path: Path) -> bool:
         return False
 
 
+def offsets_not_moof_relative(path: Path) -> bool:
+    """True if the MP4's first moof has a tfhd base data offset, or a trun with no data offset."""
+    try:
+        moof = read_top_level_box(path, b"moof") or b""
+        flags = {(kind, moof[body + 3] & 0x01) for kind, body, end in walk(moof) if end - body >= 4}
+    except (OSError, struct.error, RecursionError):
+        return False
+    return (b"tfhd", 1) in flags or (b"trun", 0) in flags
+
+
 def decrypter_for(path: Path) -> str:
-    """The configured decrypter, or mp4decrypt for a multi-layer (MV-HEVC) track.
+    """The configured decrypter, or mp4decrypt for a track that shaka-packager misreads.
 
     shaka-packager refuses a version 3 dvvC (Dolby Vision profile 20) and, before v3.5.0, drops lhvC and vexu.
+    shaka-packager also ignores the tfhd base data offset and reads a trun with no data offset as offset 0 of the moof.
     """
     configured = str(getattr(config, "decryption", "")).lower()
-    if configured != "mp4decrypt" and has_second_view(path):
+    if configured == "mp4decrypt":
+        return configured
+    if has_second_view(path):
         log.debug(f"Decrypting {path.name} with mp4decrypt: it holds a second video layer (lhvC)")
+        return "mp4decrypt"
+    if offsets_not_moof_relative(path):
+        log.debug(f"Decrypting {path.name} with mp4decrypt: its sample offsets are not relative to the moof")
         return "mp4decrypt"
     return configured
 
@@ -259,16 +280,17 @@ def senc_protects_samples(buf: bytes, body: int, end: int) -> bool:
     read_per_sample_iv_size.
     """
     flags = int.from_bytes(buf[body + 1 : body + 4], "big")
-    pos = body + 4 + (20 if flags & 0x1 else 0)
+    pos = body + 4 + (20 if flags & 0x1 else 0)  # PIFF override: AlgorithmID(3)+IV_size(1)+KID(16)
     if pos + 4 > end:
         return False
     return int.from_bytes(buf[pos : pos + 4], "big") > 0
 
 
-def read_top_boxes(f: BinaryIO) -> Iterator[tuple[bytes, Optional[bytes]]]:
+def read_top_boxes(f: BinaryIO) -> Iterator[tuple[bytes, bytes | None]]:
     """Yield each top-level box type, with the body of a moov or moof. Every other body is skipped.
 
-    Raises ValueError when a moov or moof claims more bytes than the file has left.
+    Raises ValueError when a moov or moof claims more bytes than the file has left, or when the file
+    ends inside the largesize field of a box.
     """
     file_size = os.fstat(f.fileno()).st_size
     while True:
@@ -278,7 +300,10 @@ def read_top_boxes(f: BinaryIO) -> Iterator[tuple[bytes, Optional[bytes]]]:
         size, kind = struct.unpack(">I4s", head)
         body_size = size - 8
         if size == 1:
-            body_size = struct.unpack(">Q", f.read(8))[0] - 16
+            large = f.read(8)
+            if len(large) < 8:
+                raise ValueError(f"{kind!r} box is larger than the rest of the file")
+            body_size = struct.unpack(">Q", large)[0] - 16
         elif size == 0:
             return
         if body_size < 0:
@@ -292,7 +317,7 @@ def read_top_boxes(f: BinaryIO) -> Iterator[tuple[bytes, Optional[bytes]]]:
             yield kind, None
 
 
-def kid_windows(path: Path) -> Optional[KidMap]:
+def kid_windows(path: Path) -> KidMap | None:
     """Map each KID that encrypts part of a fragmented MP4 to a few fragment time windows, in seconds.
 
     Reads only the moov and moof boxes of the ciphertext and skips every mdat, so a large
@@ -308,7 +333,7 @@ def kid_windows(path: Path) -> Optional[KidMap]:
     """
     timescales: dict[int, int] = {}
     handlers: dict[int, bytes] = {}
-    entries: dict[int, list[Optional[UUID]]] = {}
+    entries: dict[int, list[UUID | None]] = {}
     defaults: dict[int, tuple[int, int]] = {}
     moov_groups: dict[int, list[Seig]] = {}
     fragments: list[Fragment] = []
@@ -334,6 +359,7 @@ def kid_windows(path: Path) -> Optional[KidMap]:
                                 timescale = struct.unpack_from(">I", box, body + (20 if box[body] == 1 else 12))[0]
                                 timescales[track] = timescale
                             elif kind_ == b"hdlr":
+                                # the mdia handler comes first; a QuickTime minf can hold a data handler after it
                                 handlers.setdefault(track, box[body + 8 : body + 12])
                             elif kind_ == b"stsd":
                                 entries[track], encrypted = sample_entries(box, body, box_end)
@@ -385,10 +411,10 @@ def pick_windows(spans: list[tuple[float, float]], longest: float = 4.0) -> list
     a right key.
     The last window ends where the KID's last run of fragments ends.
     """
-    spans = sorted(span for span in spans if span[1] > span[0])
+    spans = sorted(span for span in spans if span[1] > span[0])  # a duplicated tfdt gives an empty span
     if not spans:
         return []
-    runs: list[list[float]] = []
+    runs: list[list[float]] = []  # [start, end] of each run of back-to-back fragments
     for start, end in spans:
         if runs and abs(start - runs[-1][1]) <= 1e-3:
             runs[-1][1] = end
@@ -421,7 +447,7 @@ def trun_totals(moof: bytes, truns: list[int], default_duration: int) -> tuple[i
 
 def read_fragment(
     moof: bytes,
-    entries: dict[int, list[Optional[UUID]]],
+    entries: dict[int, list[UUID | None]],
     defaults: dict[int, tuple[int, int]],
     moov_groups: dict[int, list[Seig]],
     clock: dict[int, int],
@@ -438,7 +464,7 @@ def read_fragment(
             continue
         track, time, entry, default_duration = 0, None, 0, 0
         groups: list[Seig] = []
-        runs: Optional[list[tuple[int, int]]] = None
+        runs: list[tuple[int, int]] | None = None
         truns: list[int] = []
         for kind_, body, box_end in children(moof, traf, traf_end):
             if kind_ == b"tfhd":
@@ -478,7 +504,7 @@ def read_fragment(
         if runs is not None:
             indexes = [index for count, index in runs if count]
             if samples > sum(count for count, _ in runs):
-                indexes.append(0)
+                indexes.append(0)  # samples past the last run take the sample entry's tenc
         kids: set[UUID] = set()
         for index in indexes:
             if index == 0:

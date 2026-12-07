@@ -5,20 +5,24 @@ from __future__ import annotations
 import logging
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable, Optional, overload
+from typing import overload
 from urllib.parse import urlsplit, urlunsplit
 
 REDACTED = "***"
 
+# user:pass@ userinfo embedded in any URL (proxy URLs, remote server URLs)
 URL_USERINFO_RE = re.compile(r"(?<=://)[^/@]+@")
 
+# secret-bearing query parameters in URLs that end up in free text; the affixes catch
+# access_token=, client_secret=, api-key= - "_" is a word character, so \b alone misses them
 SENSITIVE_QUERY_PARAM_RE = re.compile(
     r"(?i)(?<![\w-])([\w-]*(?:password|passwd|pwd|token|api[_-]?key|secret)[\w-]*|auth)=([^&#\s\"']+)"
 )
 
 
-def redact_text(text: Optional[str], secrets: Iterable[str] = ()) -> Optional[str]:
+def redact_text(text: str | None, secrets: Iterable[str] = ()) -> str | None:
     """
     Mask URL userinfo, secret-bearing query parameters, and any known secret
     strings inside a free-text value before unshackle logs or serializes it.
@@ -27,6 +31,7 @@ def redact_text(text: Optional[str], secrets: Iterable[str] = ()) -> Optional[st
         return text
     text = URL_USERINFO_RE.sub(f"{REDACTED}@", text)
     text = SENSITIVE_QUERY_PARAM_RE.sub(rf"\1={REDACTED}", text)
+    # longest first so substrings don't survive partial replacement
     for secret in sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True):
         text = text.replace(secret, REDACTED)
     return text
@@ -75,6 +80,7 @@ def path_bases() -> list[tuple[str, str]]:
     """
     candidates: list[tuple[str, str]] = []
     try:
+        # redact.py lives at <root>/unshackle/core/utils/redact.py -> parents[3] == project/install root
         candidates.append((str(Path(__file__).resolve().parents[3]), "<unshackle>"))
     except (OSError, IndexError):
         pass
@@ -89,6 +95,7 @@ def path_bases() -> list[tuple[str, str]]:
     bases: list[tuple[str, str]] = []
     seen: set[str] = set()
     for base, token in candidates:
+        # cover both separator conventions (a path may be logged with / even on Windows)
         for variant in (base, base.replace("\\", "/"), base.replace("/", "\\")):
             if variant and variant not in seen:
                 seen.add(variant)
@@ -103,7 +110,7 @@ PATH_BASES = path_bases()
 def path_redaction_enabled() -> bool:
     """Path-prefix redaction is on unless ``config.redact_paths`` is explicitly False."""
     try:
-        from unshackle.core.config import config
+        from unshackle.core.config import config  # lazy: config doesn't import redact, so no cycle
 
         return bool(getattr(config, "redact_paths", True))
     except (ImportError, AttributeError):
@@ -114,7 +121,7 @@ def path_redaction_enabled() -> bool:
 def redact_path(text: str) -> str: ...
 @overload
 def redact_path(text: None) -> None: ...
-def redact_path(text: Optional[str]) -> Optional[str]:
+def redact_path(text: str | None) -> str | None:
     """Replace local base-directory prefixes (install root, venv, home) in ``text`` with tokens.
 
     Idempotent and cheap. It touches only the strings that contain a known base dir, so URLs
@@ -128,11 +135,13 @@ def redact_path(text: Optional[str]) -> Optional[str]:
     return text
 
 
+# any http(s) URL embedded in free text (content/manifest/segment/api locations)
 URL_RE = re.compile(r"https?://[^\s\"'<>\\]+", re.IGNORECASE)
+# a plausible file extension to preserve (e.g. .mpd, .m3u8, .mp4, .m4s, .vtt)
 EXT_RE = re.compile(r"^\.[A-Za-z0-9]{1,5}$")
 
 
-def collapse_url(match: "re.Match[str]") -> str:
+def collapse_url(match: re.Match[str]) -> str:
     url = match.group(0)
     try:
         suffix = Path(urlsplit(url).path).suffix
@@ -143,7 +152,7 @@ def collapse_url(match: "re.Match[str]") -> str:
     return f"redacted{suffix}"
 
 
-def redact_url(text: Optional[str]) -> Optional[str]:
+def redact_url(text: str | None) -> str | None:
     """Collapse every http(s) URL in ``text`` to ``redacted[.ext]``.
 
     Hides media/CDN/manifest/segment/api locations (host + path + query) from shareable debug
@@ -155,12 +164,12 @@ def redact_url(text: Optional[str]) -> Optional[str]:
     return URL_RE.sub(collapse_url, text)
 
 
-def redact_all(text: Optional[str]) -> Optional[str]:
+def redact_all(text: str | None) -> str | None:
     """Full redaction for logged strings: secrets, then URLs, then local path prefixes."""
     return redact_path(redact_url(redact_text(text)))
 
 
-def redact_secrets(text: Optional[str]) -> Optional[str]:
+def redact_secrets(text: str | None) -> str | None:
     """Redact text that goes back to the caller: secrets and local path prefixes only.
 
     URLs stay readable. The caller supplied the URL that failed, or already holds it, so a

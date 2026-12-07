@@ -8,7 +8,17 @@ DOWNLOAD_CANCELLED = Event()
 DOWNLOAD_LICENCE_ONLY = Event()
 
 DEFAULT_SAMPLE = (120, 180)
+HTTP_LOGGERS = ("urllib3", "urllib3.connectionpool", "requests", "rnet", "httpx", "httpcore", "hpack", "h2")
 DOWNLOAD_ALL_DRM = Event()
+
+
+class RunCancel:
+    """The user's Ctrl+C in a download pool. A failed track never sets it, and each run starts with it clear.
+
+    Not an Event: a second Ctrl+C in its ``set`` can leave its lock held, and each thread that waits on it then hangs.
+    """
+
+    pressed = False
 
 
 class DownloadCancelled(Exception):
@@ -21,8 +31,8 @@ class DownloadCancelled(Exception):
 
 
 DRM_SORT_MAP = ["ClearKey", "Widevine"]
-LANGUAGE_MAX_DISTANCE = 5
-LANGUAGE_EXACT_DISTANCE = 0
+LANGUAGE_MAX_DISTANCE = 5  # this is max to be considered "same", e.g., en, en-US, en-AU
+LANGUAGE_EXACT_DISTANCE = 0  # exact match only, no variants
 VIDEO_CODEC_MAP = {"AVC": "H.264", "HEVC": "H.265", "VVC": "H.266"}
 DYNAMIC_RANGE_MAP = {
     "HDR10": "HDR",
@@ -34,8 +44,9 @@ DYNAMIC_RANGE_MAP = {
 }
 AUDIO_CODEC_MAP = {
     "E-AC-3": "DDP",
-    "DD+": "DDP",
+    "DD+": "DDP",  # Audio.Codec.EC3's value, which the REST API names a track by
     "AC-3": "DD",
+    "AC-4": "AC4",
     "DTS-UHD": "DTS-X",
     "DTS LBR": "DTS-LBR",
     "MPEG-H 3D Audio": "MPEG-H",
@@ -45,10 +56,15 @@ AUDIO_CODEC_MAP = {
 SPACED_AUDIO_CODECS = {"DTS-X"}
 
 context_settings = dict(
-    help_option_names=["-?", "-h", "--help"],
-    max_content_width=116,
+    help_option_names=["-?", "-h", "--help"],  # default only has --help
+    max_content_width=116,  # max PEP8 line-width, -4 to adjust for initial indent
 )
 
+# For use in signatures of functions which take one specific type of track at a time
+# (it can't be a list that contains e.g. both Video and Audio objects)
 TrackT = TypeVar("TrackT", bound="Track")
 
+# For general use in lists that can contain mixed types of tracks.
+# list[Track] won't work because list is invariant.
+# TODO: Add Chapter?
 AnyTrack = Union["Video", "Audio", "Subtitle"]

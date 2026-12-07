@@ -10,7 +10,6 @@ import sqlite3
 import tempfile
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
-from typing import Dict, List, Optional
 
 
 def get_firefox_root() -> Path:
@@ -49,7 +48,7 @@ def get_latest_profile_path(ff_root: Path) -> Path:
     return max(valid_profiles, key=lambda p: (p / "cookies.sqlite").stat().st_mtime)
 
 
-def get_local_storage_data(profile_path: Path, hosts: List[str], tmp_dir_path: Path) -> Dict[str, str]:
+def get_local_storage_data(profile_path: Path, hosts: list[str], tmp_dir_path: Path) -> dict[str, str]:
     """
     Extracts LocalStorage tokens from webappsstore.sqlite with strict origin matching.
     Operates within a secure temporary directory.
@@ -67,6 +66,8 @@ def get_local_storage_data(profile_path: Path, hosts: List[str], tmp_dir_path: P
         cursor = conn.cursor()
 
         for host in hosts:
+            # Firefox stores LocalStorage as reversed host (e.g., moc.example.:https:443)
+            # Use strict prefix matching to prevent over-broad harvesting
             reversed_host = host[::-1]
             query = "SELECT key, value FROM webappsstore2 WHERE originKey LIKE ?"
             cursor.execute(query, (f"{reversed_host}.%",))
@@ -81,12 +82,13 @@ def get_local_storage_data(profile_path: Path, hosts: List[str], tmp_dir_path: P
     return extracted_storage
 
 
-def get_firefox_cookies(service_settings: dict) -> Optional[CookieJar]:
+def get_firefox_cookies(service_settings: dict) -> CookieJar | None:
     """
     Extracts cookies and optionally localStorage from Firefox based on provided host patterns.
     Implements security hardening and data consistency (it can copy the WAL log) as per PR review.
     """
     raw_hosts = service_settings.get("hosts", [])
+    # Filter empty or dangerously short hosts to prevent full store dumps (Finding #3)
     priority_hosts = [h.strip().lower() for h in raw_hosts if h and len(h.strip()) >= 3]
     use_local_storage = service_settings.get("local_storage", False)
 
@@ -108,6 +110,7 @@ def get_firefox_cookies(service_settings: dict) -> Optional[CookieJar]:
         temp_wal = tmp_dir_path / "cookies.sqlite-wal"
 
         try:
+            # Copy main DB and its WAL log to ensure fresh data capture (Finding #5)
             shutil.copy2(profile_path / "cookies.sqlite", temp_db)
             wal_path = profile_path / "cookies.sqlite-wal"
             if wal_path.exists():
@@ -117,6 +120,7 @@ def get_firefox_cookies(service_settings: dict) -> Optional[CookieJar]:
             cursor = conn.cursor()
 
             for host in priority_hosts:
+                # Precise matching: exact host or dot-prefixed domain suffix (Finding #2)
                 query = """
                     SELECT host, name, value, path, expiry, isSecure, isHttpOnly
                     FROM moz_cookies

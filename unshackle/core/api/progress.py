@@ -7,17 +7,23 @@ a bitrate-weighted percentage, track counts, and the labels of the tracks downlo
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from unshackle.core.api.sanitize import sanitize_log
 from unshackle.core.constants import AnyTrack
 from unshackle.core.utilities import standard_resolution
 
+if TYPE_CHECKING:
+    from unshackle.core.api.job_channel import ProgressSink
+
 JOB_PROGRESS_TERMINAL_STATES = {"Downloaded", "Decrypted", "[yellow]SKIPPED"}
 PROGRESS_EMIT_INTERVAL = 0.5
 
+# Weight for a track with no bitrate (subtitles); small vs media bitrates so subs barely move the bar.
 SUBTITLE_PROGRESS_WEIGHT = 50_000.0
 
+# Downloads fill 0..this; dl.result drives the remainder (repackaging, muxing) up to 100.
 DOWNLOAD_PROGRESS_CEILING = 90.0
 
 
@@ -62,7 +68,7 @@ def track_progress_weight(track: AnyTrack) -> float:
 def build_job_progress_callables(
     tracks: list[AnyTrack],
     inner_callables: list[Callable[..., None]],
-    sink: Callable[[dict[str, Any]], None],
+    sink: ProgressSink,
 ) -> list[Callable[..., None]]:
     """Wrap each track's progress callable so ``sink`` receives aggregate job progress.
 
@@ -83,14 +89,17 @@ def build_job_progress_callables(
     started = [False] * total
     seg_done = [0.0] * total
     seg_total = [0.0] * total
-    speeds: list[Optional[str]] = [None] * total
+    speeds: list[str | None] = [None] * total
     last_emit = 0.0
-    last_shape: Optional[tuple[Any, ...]] = None
+    last_shape: tuple[Any, ...] | None = None
 
     def emit() -> None:
         nonlocal last_emit, last_shape
         completed = sum(done)
-        progress = sum(w * f for w, f in zip(weights, fractions)) * DOWNLOAD_PROGRESS_CEILING / total_weight
+        # Downloads fill 0..DOWNLOAD_PROGRESS_CEILING; dl.result drives muxing up to 100.
+        progress = (
+            sum(w * f for w, f in zip(weights, fractions, strict=False)) * DOWNLOAD_PROGRESS_CEILING / total_weight
+        )
         active = [labels[i] for i in range(total) if started[i] and not done[i]]
         if active:
             phase = "downloading " + ", ".join(active[:3])
@@ -120,7 +129,6 @@ def build_job_progress_callables(
                 "segments_done": seg_done[active_i] if active_i is not None else 0.0,
                 "segments_total": seg_total[active_i] if active_i is not None else 0.0,
                 "speed": speeds[active_i] if active_i is not None else None,
-                "status": "downloading",
             }
         )
 
@@ -144,6 +152,7 @@ def build_job_progress_callables(
                 done[index] = True
                 fractions[index] = 1.0
             elif counts["total"]:
+                # max() keeps the fraction monotonic across the download->decrypt callable reuse.
                 fractions[index] = max(fractions[index], min(1.0, counts["completed"] / counts["total"]))
             emit()
             return inner(*args, **kwargs)

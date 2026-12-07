@@ -83,6 +83,7 @@ class Selector:
         visible_indices = self.get_visible_indices()
 
         if self.cursor_index not in visible_indices:
+            # Fallback if cursor got hidden (should be handled in move, but safety check)
             self.cursor_index = visible_indices[0] if visible_indices else 0
 
         try:
@@ -168,6 +169,7 @@ class Selector:
 
         total_visible = len(visible_indices)
 
+        # Calculate current logical page
         current_page = self.scroll_offset // self.page_size
         total_pages = (total_visible + self.page_size - 1) // self.page_size
 
@@ -176,7 +178,9 @@ class Selector:
         if 0 <= new_page < total_pages:
             self.scroll_offset = new_page * self.page_size
 
+            # Move cursor to top of new page
             try:
+                # Calculate what visual index corresponds to the start of the new page
                 new_visual_cursor = self.scroll_offset
                 if new_visual_cursor < len(visible_indices):
                     self.cursor_index = visible_indices[new_visual_cursor]
@@ -244,18 +248,20 @@ class Selector:
         import msvcrt
 
         key = msvcrt.getch()
+        # Ctrl+C (0x03) or ESC (0x1b)
         if key == b"\x03" or key == b"\x1b":
             return "CANCEL"
+        # Special keys prefix (Arrow keys, etc., send 0xe0 or 0x00 first)
         if key == b"\xe0" or key == b"\x00":
             try:
                 key = msvcrt.getch()
-                if key == b"H":
+                if key == b"H":  # Arrow Up
                     return "UP"
-                if key == b"P":
+                if key == b"P":  # Arrow Down
                     return "DOWN"
-                if key == b"K":
+                if key == b"K":  # Arrow Left
                     return "LEFT"
-                if key == b"M":
+                if key == b"M":  # Arrow Right
                     return "RIGHT"
             except Exception:
                 pass
@@ -293,6 +299,7 @@ class Selector:
         Returns command strings such as 'UP', 'DOWN', or 'ENTER'.
         """
         char = click.getchar()
+        # Ctrl+C
         if char == "\x03":
             return "CANCEL"
 
@@ -305,18 +312,18 @@ class Selector:
         if char in mapping:
             return mapping[char]
 
-        if char == "\x1b":
+        if char == "\x1b":  # ESC
             try:
                 next1 = click.getchar()
-                if next1 in ("[", "O"):
+                if next1 in ("[", "O"):  # Sequence indicators
                     next2 = click.getchar()
-                    if next2 == "A":
+                    if next2 == "A":  # Arrow Up
                         return "UP"
-                    if next2 == "B":
+                    if next2 == "B":  # Arrow Down
                         return "DOWN"
-                    if next2 == "C":
+                    if next2 == "C":  # Arrow Right
                         return "RIGHT"
-                    if next2 == "D":
+                    if next2 == "D":  # Arrow Left
                         return "LEFT"
                 return "CANCEL"
             except Exception:

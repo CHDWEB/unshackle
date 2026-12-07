@@ -18,11 +18,10 @@ import html
 import logging
 import math
 import re
-import subprocess
-import time
+from collections.abc import Mapping
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, Mapping, Optional, Protocol
+from typing import Any, Protocol
 
 import pycaption
 import pysubs2
@@ -30,12 +29,14 @@ from subby import CommonIssuesFixer, SAMIConverter, WebVTTConverter, WVTTConvert
 
 from unshackle.core import binaries
 from unshackle.core.tracks.subtitle import Subtitle
-from unshackle.core.utils.subprocess import log_tool_run
+from unshackle.core.utils.subprocess import run_tool
 
 log = logging.getLogger("subtitle")
 
 Codec = Subtitle.Codec
 
+# SubtitleEdit (and the cross-platform seconv port) /convert format names.
+# Shared by SubtitleEditBackend, strip_hearing_impaired and reverse_rtl so the map lives once.
 SUBTITLE_EDIT_FORMATS: dict[Codec, str] = {
     Codec.SubRip: "subrip",
     Codec.SubStationAlpha: "substationalpha",
@@ -46,6 +47,7 @@ SUBTITLE_EDIT_FORMATS: dict[Codec, str] = {
     Codec.MicroDVD: "microdvd",
 }
 
+# pycaption can only WRITE these three formats.
 PYCAPTION_WRITERS = {
     Codec.SubRip: pycaption.SRTWriter,
     Codec.TimedTextMarkupLang: pycaption.DFXPWriter,
@@ -76,7 +78,7 @@ def subtitleedit_args(
     src: Path,
     fmt: str,
     *,
-    output_folder: Optional[Path] = None,
+    output_folder: Path | None = None,
     convert_colors: bool = False,
     remove_hi: bool = False,
     reverse_rtl: bool = False,
@@ -115,6 +117,8 @@ def subtitleedit_args(
 
 SUBSTATION: frozenset[Codec] = frozenset({Codec.SubStationAlpha, Codec.SubStationAlphav4})
 
+# Styled SubStation formats flattened to SRT lose positioning/colours/italics.
+# Never performed automatically, only when the user explicitly forces a target format.
 LOSSY_DOWNCONVERTS: frozenset[tuple[Codec, Codec]] = frozenset(
     {
         (Codec.SubStationAlpha, Codec.SubRip),
@@ -148,6 +152,7 @@ class SubtitleEditBackend:
         return bool(binaries.SubtitleEdit)
 
     def can_convert(self, source: Codec, target: Codec) -> bool:
+        # Segmented box formats cannot be read by SubtitleEdit.
         if source in (Codec.fTTML, Codec.fVTT):
             return False
         return source in self.reads and target in self.writes
@@ -165,16 +170,9 @@ class SubtitleEditBackend:
             output_folder=out.parent,
             convert_colors=(target == Codec.SubRip),
         )
-        se_start = time.monotonic()
-        subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        log_tool_run(
-            "SubtitleEdit convert",
-            "SubtitleEdit",
-            0,
-            duration_ms=round((time.monotonic() - se_start) * 1000, 1),
-            source=str(source),
-            target=str(target),
-        )
+        run_tool("SubtitleEdit", args, "SubtitleEdit convert", source=str(source), target=str(target))
+        # SE5 names the output <input-stem>.<format-ext>, which may differ from our target
+        # suffix (e.g. timedtext1.0 -> .ttml). Normalise it onto `out`.
         if not out.exists():
             produced = next((p for p in out.parent.glob(f"{src.stem}.*") if p not in (src, out)), None)
             if produced is None:
@@ -195,6 +193,7 @@ class Pysubs2Backend:
         return source in self.formats and target in self.formats
 
     def rank(self, source: Codec, target: Codec) -> int:
+        # Preferred reader for styled SubStation sources; solid general fallback otherwise.
         return 1 if source in SUBSTATION else 2
 
     def convert(self, source: Codec, src: Path, target: Codec, out: Path) -> None:
@@ -207,6 +206,7 @@ class SubbyBackend:
 
     name = "subby"
     reads = frozenset({Codec.WebVTT, Codec.fVTT, Codec.SAMI})
+    # Native SRT output; non-SRT targets re-encoded from the SRT intermediate via pycaption.
     writes = frozenset({Codec.SubRip, Codec.TimedTextMarkupLang, Codec.WebVTT})
     converters = {
         Codec.WebVTT: WebVTTConverter,
@@ -221,6 +221,7 @@ class SubbyBackend:
         return source in self.reads and target in self.writes
 
     def rank(self, source: Codec, target: Codec) -> int:
+        # Great for *->SRT (adds cleanup); the SRT intermediate is lossy for other targets.
         return 1 if target == Codec.SubRip else 5
 
     def convert(self, source: Codec, src: Path, target: Codec, out: Path) -> None:
@@ -273,7 +274,7 @@ REGISTRY: list[SubtitleBackend] = [
 ]
 
 
-def resolve_backends(source: Codec, target: Codec, *, pin: Optional[str] = None) -> list[SubtitleBackend]:
+def resolve_backends(source: Codec, target: Codec, *, pin: str | None = None) -> list[SubtitleBackend]:
     """Available backends that can convert source->target, ordered by rank. A pinned backend goes first."""
     available = [b for b in REGISTRY if b.is_available() and b.can_convert(source, target)]
     if pin:
@@ -283,6 +284,7 @@ def resolve_backends(source: Codec, target: Codec, *, pin: Optional[str] = None)
     return sorted(available, key=lambda b: b.rank(source, target))
 
 
+# Formats with no entity syntax of their own. WebVTT and TTML keep theirs escaped.
 PLAIN_TEXT_TARGETS: frozenset[Codec] = frozenset({Codec.SubRip, Codec.SubStationAlpha, Codec.SubStationAlphav4})
 
 
@@ -370,7 +372,7 @@ def build_ass_style(fields: Mapping[str, Any]) -> pysubs2.SSAStyle:
     return style
 
 
-def style_substation(path: Path, style: pysubs2.SSAStyle, video_size: Optional[tuple[int, int]]) -> None:
+def style_substation(path: Path, style: pysubs2.SSAStyle, video_size: tuple[int, int] | None) -> None:
     """Give every style of a converted SSA/ASS file the look of ``style``.
 
     A file with no PlayResY gets a 1080-line canvas in the shape of the video. A file with one keeps it, so positions
@@ -422,7 +424,7 @@ def finalize(sub: Subtitle, target: Codec, out: Path) -> Path:
     return out
 
 
-def time_sorted_copy(src: Path) -> Optional[Path]:
+def time_sorted_copy(src: Path) -> Path | None:
     """
     Copy an SSA/ASS file with its events in start-time order, or return None when it is already in order.
 
@@ -442,7 +444,7 @@ def time_sorted_copy(src: Path) -> Optional[Path]:
     return copy
 
 
-def run_conversion(sub: Subtitle, target: Codec, *, pin: Optional[str] = None, forced: bool = False) -> Path:
+def run_conversion(sub: Subtitle, target: Codec, *, pin: str | None = None, forced: bool = False) -> Path:
     """
     Convert ``sub`` to ``target`` using the best available backend, falling back through the
     capability chain on failure.
@@ -472,7 +474,7 @@ def run_conversion(sub: Subtitle, target: Codec, *, pin: Optional[str] = None, f
 
     out = src.with_suffix(f".{target.value.lower()}")
     sorted_src = time_sorted_copy(src) if source in SUBSTATION and target not in SUBSTATION else None
-    last_exc: Optional[Exception] = None
+    last_exc: Exception | None = None
     try:
         for backend in chain:
             try:
@@ -490,4 +492,4 @@ def run_conversion(sub: Subtitle, target: Codec, *, pin: Optional[str] = None, f
         if sorted_src:
             sorted_src.unlink(missing_ok=True)
 
-    raise RuntimeError(f"All subtitle backends failed for {source.name}->{target.name}") from last_exc
+    raise RuntimeError(f"All subtitle backends failed for {source.name}->{target.name}: {last_exc}") from last_exc

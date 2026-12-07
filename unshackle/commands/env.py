@@ -3,7 +3,6 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from typing import Optional
 
 import click
 from rich.padding import Padding
@@ -347,6 +346,7 @@ def theme() -> None:
         progress.append("  12.4 MB/s", style=palette["cyan"])
         progress.append("  0:00:42", style=text2)
 
+        # one frozen frame of GradientPulseBarColumn's dark_gray-to-pink cosine sweep
         lo = Color.parse(palette["dark_gray"]).triplet
         hi = Color.parse(palette["pink"]).triplet
         assert lo and hi
@@ -418,7 +418,7 @@ def clear() -> None:
 
 @clear.command()
 @click.argument("service", type=str, required=False)
-def cache(service: Optional[str]) -> None:
+def cache(service: str | None) -> None:
     """Clear the environment cache directory."""
     log = logging.getLogger("env")
     cache_dir = config.directories.cache

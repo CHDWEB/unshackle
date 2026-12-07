@@ -6,7 +6,6 @@ import shutil
 import subprocess  # nosec B404 - git is resolved via binaries.find, args are composed locally
 import time
 from pathlib import Path
-from typing import Optional
 
 from unshackle.core import binaries
 
@@ -21,8 +20,8 @@ class DirtyServiceRepo(Exception):
         super().__init__(str(path))
 
 
-DEFAULT_TTL = 24 * 60 * 60
-STAMP_SUFFIX = ".fetch"
+DEFAULT_TTL = 24 * 60 * 60  # refresh at most once a day (mirrors UpdateChecker)
+STAMP_SUFFIX = ".fetch"  # last-fetch unix time, kept beside (not inside) the clone
 
 
 def stamp_for(dest: Path) -> Path:
@@ -58,14 +57,15 @@ def is_repo_spec(value: object) -> bool:
         return False
     if value.startswith(("http://", "https://", "ssh://", "git@")) or value.endswith(".git"):
         return True
+    # owner/repo shorthand, but only if there's no local dir by that name (paths win)
     base = value.split("@", 1)[0]
     return bool(SHORTHAND_RE.match(base)) and not Path(value).expanduser().exists()
 
 
-def parse_spec(spec: str) -> tuple[str, Optional[str], str]:
+def parse_spec(spec: str) -> tuple[str, str | None, str]:
     """Return (clone_url, branch, dest_name). This function honours `@branch` for http/shorthand, not for ssh."""
     is_ssh = spec.startswith(("git@", "ssh://"))
-    branch: Optional[str] = None
+    branch: str | None = None
     url = spec
     if not is_ssh and "@" in spec:
         url, branch = spec.rsplit("@", 1)
@@ -84,7 +84,7 @@ def slug(url: str) -> str:
 
 def repos_base() -> Path:
     """Where clones live: <first configured local services dir>/_repos (else the default)."""
-    from unshackle.core.config import Config, config
+    from unshackle.core.config import Config, config  # lazy: avoid config <-> service_repo import cycle
 
     entries = config.directories.services
     if not isinstance(entries, list):
@@ -95,7 +95,7 @@ def repos_base() -> Path:
     return Config._Directories.namespace_dir / "services" / "_repos"
 
 
-def resolve_service_repo(spec: str, *, ttl: int = DEFAULT_TTL, force: bool = False) -> Optional[Path]:
+def resolve_service_repo(spec: str, *, ttl: int = DEFAULT_TTL, force: bool = False) -> Path | None:
     """Find the local clone dir of a repo spec.
 
     First use clones it. Only a TTL-stale clone touches the network. With ``force=True``
@@ -115,7 +115,7 @@ def resolve_service_repo(spec: str, *, ttl: int = DEFAULT_TTL, force: bool = Fal
     return dest
 
 
-def clone(url: str, branch: Optional[str], dest: Path, stamp: Path) -> Optional[Path]:
+def clone(url: str, branch: str | None, dest: Path, stamp: Path) -> Path | None:
     if not binaries.Git:
         log.error("git not found on PATH; cannot fetch service repo %s", url)
         return None
@@ -128,7 +128,7 @@ def clone(url: str, branch: Optional[str], dest: Path, stamp: Path) -> Optional[
         subprocess.run(args, check=True, capture_output=True)  # nosec B603
     except subprocess.CalledProcessError as e:
         log.error("failed to clone service repo %s: %s", url, stderr_text(e))
-        shutil.rmtree(dest, ignore_errors=True)
+        shutil.rmtree(dest, ignore_errors=True)  # don't leave a half-cloned dir that sticks on retries
         return None
     write_stamp(stamp)
     log.info("cloned service repo %s", url)
@@ -140,16 +140,17 @@ def pull(dest: Path, stamp: Path) -> None:
         write_stamp(stamp)
         return
     discard_junk_workdir(dest)
+    # never clobber local edits: refuse to refresh a dirty clone and let the caller exit cleanly
     if is_dirty(dest):
         raise DirtyServiceRepo(dest)
     try:
         subprocess.run([str(binaries.Git), "-C", str(dest), "pull", "--ff-only"], check=True, capture_output=True)  # nosec B603
     except subprocess.CalledProcessError as e:
         log.warning("could not update service repo at %s, using existing copy: %s", dest, stderr_text(e))
-    write_stamp(stamp)
+    write_stamp(stamp)  # stamp regardless so a flaky remote can't trigger a fetch every run (force overrides)
 
 
-def refresh_repo(spec: str) -> tuple[Optional[Path], list[str]]:
+def refresh_repo(spec: str) -> tuple[Path | None, list[str]]:
     """Force-sync a repo to upstream and return (clone dir, git-style per-service change lines).
 
     Used by the manual ``refresh-services`` command. Each line is one service tag with a status
@@ -166,12 +167,12 @@ def refresh_repo(spec: str) -> tuple[Optional[Path], list[str]]:
     old = head(dest)
     discarded = local_dirty_services(dest)
     force_sync(dest, stamp)
-    lines = [f"!{tag}" for tag in discarded]
+    lines = [f"!{tag}" for tag in discarded]  # ! = local changes discarded
     lines += changed_services(dest, old, head(dest))
     return dest, lines
 
 
-def head(dest: Path) -> Optional[str]:
+def head(dest: Path) -> str | None:
     r = subprocess.run([str(binaries.Git), "-C", str(dest), "rev-parse", "HEAD"], capture_output=True)  # nosec B603
     return r.stdout.decode(errors="ignore").strip() if r.returncode == 0 else None
 
@@ -186,7 +187,7 @@ def local_dirty_services(dest: Path) -> list[str]:
     return sorted({line.split("/")[0] for line in r.stdout.decode(errors="ignore").splitlines() if line})
 
 
-def changed_services(dest: Path, old: Optional[str], new: Optional[str]) -> list[str]:
+def changed_services(dest: Path, old: str | None, new: str | None) -> list[str]:
     """Summarise a HEAD old->new diff as one ``+TAG``/``~TAG``/``-TAG`` token per top-level service directory."""
     if not old or not new or old == new:
         return []
@@ -198,7 +199,7 @@ def changed_services(dest: Path, old: Optional[str], new: Optional[str]) -> list
             parts = raw.split("\t")
             if len(parts) < 2:
                 continue
-            by_dir.setdefault(parts[-1].split("/")[0], set()).add(parts[0][0])
+            by_dir.setdefault(parts[-1].split("/")[0], set()).add(parts[0][0])  # parts[-1]=new path (handles renames)
     sym = {"added": "+", "modified": "~", "removed": "-"}
     lines = []
     for top in sorted(by_dir):
@@ -234,6 +235,7 @@ def is_dirty(dest: Path) -> bool:
     )  # nosec B603
     if status.returncode == 0 and status.stdout.strip():
         return True
+    # local commits ahead of upstream (committed but not pushed); no upstream → treat as clean
     ahead = subprocess.run([git, "-C", str(dest), "rev-list", "--count", "@{u}..HEAD"], capture_output=True)  # nosec B603
     if ahead.returncode == 0:
         try:

@@ -12,16 +12,19 @@ import threading
 import time
 import traceback
 from collections import OrderedDict, deque
+from collections.abc import Callable, Collection, Generator, Iterator, MutableMapping
 from concurrent.futures import FIRST_COMPLETED, wait
 from concurrent.futures.thread import ThreadPoolExecutor
 from copy import copy
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from enum import Enum
+from functools import partial
 from http.cookiejar import CookieJar
 from pathlib import Path
 from queue import Empty, Queue
 from string import Formatter
-from typing import Any, Callable, Generator, MutableMapping, Optional, Union, cast
+from typing import Any, NamedTuple, cast
 
 from requests import Session
 from requests.adapters import HTTPAdapter, Retry
@@ -31,41 +34,62 @@ from rich import filesize
 
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
+from unshackle.core.downloaders.ranges import Mode, Verdict, has_range_header, range_answer
+from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import get_debug_logger, get_extension, log_event
 from unshackle.core.utils import run_proxy
 
 MAX_ATTEMPTS = 5
 RETRY_WAIT = 2
 GAVE_UP_NOTE = "gave up after"
+# a failure with no HTTP response (DNS, refused, unreachable) is the network, not the host: it
+# fails in milliseconds, so MAX_ATTEMPTS would spend its whole backoff in about 30 seconds
 OUTAGE_ATTEMPTS = 9
 LOCAL_DISK_ERRNOS = (errno.ENOSPC, errno.EDQUOT, errno.EROFS)
+# a cut that still delivered bytes is resumable and refreshes the attempt budget; bound it
+# so a server that sends a little and closes, over and over, still terminates
 MAX_RESUMES = 50
 MIN_RESUME_PROGRESS = 1024 * 1024
 
+# a host that cuts a body it already started (per-request time limit, per-flow throttle) will
+# cut the next one at the same place. After such a cut each following request asks for a
+# bounded sub-range instead of the whole remainder, halving it on every further cut until the
+# requests fit under the limit: a sub-range that completes is a success, so it costs neither
+# an attempt nor a backoff nap.
 REQUEST_CHUNK_SIZE = 4 * 1024 * 1024
 MIN_REQUEST_CHUNK = 256 * 1024
 PROGRESS_WINDOW = 2
 
+# read timeout bounds the gap between chunks so a quiet connection errors instead of hanging
 CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 30
 
+# a probe asks for one byte, so a larger body is a host that ignored the range
 PROBE_DRAIN_LIMIT = 4096
 
+# re-request a tail segment stuck past max(HEDGE_FACTOR * median segment time, HEDGE_MIN_WAIT)
 HEDGE_FACTOR = 3
 HEDGE_MIN_WAIT = 5.0
 
 MIN_CHUNK = 524_288
 MAX_CHUNK = 4_194_304
 DEFAULT_CHUNK = 524_288
-SPEED_ROLLING_WINDOW = 10
+SPEED_ROLLING_WINDOW = 10  # seconds of history to keep for speed calculation
 
 RANGE_PARALLEL_MIN_SIZE = 64 * 1024 * 1024
 RANGE_PARALLEL_MIN_PART_SIZE = 4 * 1024 * 1024
+# the workers take parts from a shared queue, so a slow connection holds one part of this size
 RANGE_PARALLEL_PART_SIZE = 16 * 1024 * 1024
 
+# One CPython interpreter caps sustained segment throughput (GIL in the ssl read path);
+# fan a big segment batch across spawned children to reach line rate. Below this count the
+# spawn/rebuild overhead outweighs the win, so keep the in-process path.
 MP_MIN_SEGMENTS = 24
 
-TAIL_BOOST_MAX_PER_CYCLE = 4
+# Tail-end boost (opt-in, adaptive only): when only a few segments remain and workers
+# would otherwise idle, split each remaining segment into intra-segment range parts so
+# aggregate throughput holds to the end instead of collapsing to (few)x(per-connection).
+TAIL_BOOST_MAX_PER_CYCLE = 4  # cap on segments probed/split per drain cycle so blocking probes can't stall the loop
 TAIL_BOOST_MIN_SEGMENT_SIZE = 8 * 1024 * 1024
 TAIL_BOOST_PART_SIZE = 4 * 1024 * 1024
 
@@ -74,9 +98,10 @@ class SpeedWindow:
     """Rolling-window download rate over the last SPEED_ROLLING_WINDOW seconds."""
 
     def __init__(self, start: float) -> None:
+        # zero-byte seed keeps early readings from exceeding the true rate
         self.samples: deque[tuple[float, int]] = deque([(start, 0)])
 
-    def rate(self, now: float, total: int) -> Optional[float]:
+    def rate(self, now: float, total: int) -> float | None:
         self.samples.append((now, total))
         while now - self.samples[0][0] > SPEED_ROLLING_WINDOW:
             self.samples.popleft()
@@ -98,6 +123,7 @@ class TokenBucket:
         self.lock = threading.Lock()
 
     def consume(self, n: int) -> None:
+        # tokens may go negative; waiting for n > capacity would deadlock
         with self.lock:
             now = time.monotonic()
             self.tokens = min(self.capacity, self.tokens + (now - self.ts) * self.rate)
@@ -108,8 +134,7 @@ class TokenBucket:
             DOWNLOAD_CANCELLED.wait(wait)
 
 
-speed_limiter: Optional[TokenBucket] = None
-speed_limit_locked = False
+speed_limiter: TokenBucket | None = None
 
 SPEED_UNITS = {
     "": 1,
@@ -123,7 +148,7 @@ SPEED_UNITS = {
 }
 
 
-def parse_speed_limit(value: Union[str, int, float, None]) -> Optional[float]:
+def parse_speed_limit(value: str | int | float | None) -> float | None:
     """
     Parse a human-readable speed limit into bytes/sec, or None for unlimited.
 
@@ -135,7 +160,7 @@ def parse_speed_limit(value: Union[str, int, float, None]) -> Optional[float]:
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        if not math.isfinite(value) or value < 0:
+        if not 0 <= value <= sys.float_info.max:
             raise ValueError(f"Invalid speed limit {value!r}: must be a positive number of bytes/sec.")
         return float(value) or None
     text = value.strip().lower().removesuffix("/s")
@@ -144,25 +169,20 @@ def parse_speed_limit(value: Union[str, int, float, None]) -> Optional[float]:
     match = re.fullmatch(r"(\d*\.?\d+)\s*([kmg]b?|b)?", text)
     if not match:
         raise ValueError(f"Invalid speed limit {value!r}: expected 500k, 5M, 1.5G, bytes per second or 'off'")
-    return float(match.group(1)) * SPEED_UNITS[match.group(2) or ""]
+    rate = float(match.group(1)) * SPEED_UNITS[match.group(2) or ""]
+    if rate > sys.float_info.max:
+        raise ValueError(f"Invalid speed limit {value!r}: too large")
+    return rate
 
 
 def format_speed(bytes_per_sec: float) -> str:
     """Format a byte rate in the same decimal units the progress bars show."""
-    return f"{filesize.decimal(int(bytes_per_sec))}/s"
+    return f"{filesize.decimal(math.ceil(bytes_per_sec))}/s"
 
 
-def set_speed_limit(bytes_per_sec: Optional[float], lock: bool = False) -> None:
-    """
-    Set (or clear) the global download speed limit shared by all threads.
-
-    A locked limit (serve's global_speed_limit) wins: later unlocked calls,
-    like the per-job one in dl.result(), become no-ops for the process.
-    """
-    global speed_limiter, speed_limit_locked
-    if speed_limit_locked and not lock:
-        return
-    speed_limit_locked = lock
+def set_speed_limit(bytes_per_sec: float | None) -> None:
+    """Set (or clear) the download speed limit shared by all threads."""
+    global speed_limiter
     speed_limiter = TokenBucket(bytes_per_sec) if bytes_per_sec else None
 
 
@@ -202,7 +222,7 @@ class AdaptiveWorkerController:
     """
 
     def __init__(
-        self, cap: int, start: Optional[int] = None, tick: float = ADAPTIVE_TICK, window: float = SPEED_ROLLING_WINDOW
+        self, cap: int, start: int | None = None, tick: float = ADAPTIVE_TICK, window: float = SPEED_ROLLING_WINDOW
     ) -> None:
         self.cap = max(ADAPTIVE_MIN, cap)
         base = self.cap if start is None else start
@@ -210,10 +230,10 @@ class AdaptiveWorkerController:
         self.tick = tick
         self.window = window
         self._samples: deque[tuple[float, int]] = deque()
-        self._first_sample: Optional[float] = None
+        self._first_sample: float | None = None
         self._errors = 0
-        self._last_tick: Optional[float] = None
-        self._last_action: Optional[str] = None
+        self._last_tick: float | None = None
+        self._last_action: str | None = None
         self._speed_before_increase = 0.0
         self._target_before_increase = self.target
         self._cooldown = False
@@ -232,7 +252,7 @@ class AdaptiveWorkerController:
     def record_error(self, now: float) -> None:
         self._errors += 1
 
-    def speed(self, now: float, span: Optional[float] = None) -> float:
+    def speed(self, now: float, span: float | None = None) -> float:
         """Rolling bytes/sec over the window, or over the trailing ``span`` seconds when given."""
         self.prune(now)
         if not self._samples:
@@ -246,9 +266,12 @@ class AdaptiveWorkerController:
         return sum(n for _, n in self._samples) / elapsed
 
     def warmed_up(self, now: float) -> bool:
+        # half a tick of samples gives enough of a baseline to probe against; waiting for
+        # a full speed window would idle the ramp at the start of every download.
+        # measured from the first-ever sample so pruning cannot starve the check
         return self._first_sample is not None and (now - self._first_sample) >= self.tick / 2
 
-    def update(self, now: float, inflight_plus_remaining: Optional[int] = None) -> int:
+    def update(self, now: float, inflight_plus_remaining: int | None = None) -> int:
         """Evaluate the policy at most once per tick. Return the current target.
 
         ``inflight_plus_remaining`` (when given) is the count of segments still in flight or
@@ -279,15 +302,18 @@ class AdaptiveWorkerController:
             self._last_action = None
             return self.target
 
-        reason: Optional[str] = None
+        reason: str | None = None
         if errors >= ADAPTIVE_ERROR_BURST:
             self.target = max(ADAPTIVE_MIN, self.target // 2)
             self._cooldown = True
             self._last_action = None
             reason = "error_burst"
         elif inflight_plus_remaining is not None and inflight_plus_remaining < self.target:
+            # tail guard: too little work to saturate the target, so a low measured speed
+            # here reflects starvation rather than a plateau, so hold and skip the probe/revert this tick
             pass
         elif self._last_action == "increase" and probe_speed < ADAPTIVE_PLATEAU_GAIN * self._speed_before_increase:
+            # last probe upward did not pay off: revert it and hold
             self.target = max(ADAPTIVE_MIN, self._target_before_increase)
             self._last_action = None
             reason = "plateau"
@@ -313,7 +339,7 @@ class AdaptiveWorkerController:
         return self.target
 
 
-def permanent_status(exc: BaseException) -> Optional[int]:
+def permanent_status(exc: BaseException) -> int | None:
     """HTTP status of ``exc`` when it is a client error that no retry can fix.
 
     408 and 429 do not count: they are transient, and a fan-out that trips a per-client rate
@@ -356,15 +382,15 @@ def retry_sleep(exc: Exception, attempts: int) -> float:
         except Exception:
             retry_after = None
         if retry_after:
-            wait: Optional[float] = None
+            wait: float | None = None
             try:
                 wait = float(retry_after)
             except ValueError:
                 try:
                     retry_date = parsedate_to_datetime(retry_after)
                     if retry_date.tzinfo is None:
-                        retry_date = retry_date.replace(tzinfo=timezone.utc)
-                    wait = (retry_date - datetime.now(timezone.utc)).total_seconds()
+                        retry_date = retry_date.replace(tzinfo=UTC)
+                    wait = (retry_date - datetime.now(UTC)).total_seconds()
                 except Exception:
                     wait = None
             if wait is not None and math.isfinite(wait):
@@ -378,6 +404,76 @@ def retries_exhausted(exc: BaseException) -> bool:
     return any(str(note).startswith(GAVE_UP_NOTE) for note in getattr(exc, "__notes__", ()))
 
 
+class RetryAction(Enum):
+    GIVE_UP = "give_up"
+    RESUME = "resume"
+    RETRY = "retry"
+
+
+class RetryVerdict(NamedTuple):
+    action: RetryAction
+    limit: int
+    delay: float = 0.0
+    tries: int = 0
+
+
+class RetryBudget:
+    """The retry counters of one download() call.
+
+    A failure spends MAX_ATTEMPTS, or OUTAGE_ATTEMPTS on a separate counter for an outage, and progress refreshes
+    both, so ``failures`` never resets: the give-up note reports it.
+    """
+
+    def __init__(self) -> None:
+        self.attempts = 1
+        self.outages = 0
+        self.failures = 0
+        self.resumes = 0
+        self.request_limit: int | None = None
+        self.high_water = 0
+
+    def on_progress(self, offset: int | None = None) -> None:
+        """Refresh the budget after a whole sub-range, or when a resume ``offset`` passes the high water."""
+        if offset is not None:
+            if offset <= self.high_water:
+                return
+            self.high_water = offset
+        self.attempts = 1
+        self.outages = 0
+
+    def on_failure(
+        self, exc: Exception, *, outage: bool, progress: int, item_range: bool, stop: bool = False
+    ) -> RetryVerdict:
+        """Count a failure and tell download() to give up, resume or retry after ``delay``.
+
+        ``progress`` is the bytes secured since the try started; ``stop`` gives up at once (cancel, disk error).
+        A cut after MIN_RESUME_PROGRESS new bytes is a resume and spends no attempt, because a CDN that throttles a
+        flow and closes it every few seconds would otherwise spend MAX_ATTEMPTS partway into a large part.
+        """
+        self.failures += 1
+        if outage:
+            self.outages += 1
+        limit = OUTAGE_ATTEMPTS if outage else MAX_ATTEMPTS
+        if stop or (self.outages if outage else self.attempts) >= limit:
+            return RetryVerdict(RetryAction.GIVE_UP, limit)
+        action = RetryAction.RETRY
+        if progress >= MIN_RESUME_PROGRESS and self.resumes < MAX_RESUMES:
+            action = RetryAction.RESUME
+            self.resumes += 1
+            self.attempts = 0
+            if not item_range:
+                # the host cut a body it was already delivering, so ask for less next time
+                self.request_limit = (
+                    REQUEST_CHUNK_SIZE
+                    if self.request_limit is None
+                    else max(MIN_REQUEST_CHUNK, self.request_limit // 2)
+                )
+        tries = self.outages if outage else max(1, self.attempts)
+        if not outage:
+            self.attempts += 1
+        return RetryVerdict(action, limit, retry_sleep(exc, tries), tries)
+
+
 def is_requests_session(session: Any) -> bool:
     """Whether the HTTP session is a standard requests.Session (it has ``resp.raw``)."""
     return isinstance(session, Session)
@@ -386,12 +482,16 @@ def is_requests_session(session: Any) -> bool:
 def no_retry_session(session: Session) -> Session:
     """A shallow copy of ``session`` whose adapters never retry, sharing its state and pools.
 
+    The view writes no debug_requests debug-log entry: segment and probe requests stay out of the record.
+
     download() owns segment retries, so a mounted urllib3 ``Retry`` nests inside a single
     attempt: one 429 carrying ``Retry-After: 60`` costs five one-minute sleeps before
     download() even sees the failure. requests takes no per-call retry override, and track
     threads share the caller's session, so remounting it is not an option.
     """
-    view = copy(session)
+    from unshackle.core.session import unrecorded_view
+
+    view = unrecorded_view(session)
     view.adapters = OrderedDict()
     for prefix, adapter in session.adapters.items():
         twin = copy(adapter)
@@ -410,6 +510,132 @@ def is_rnet_session(session: Any) -> bool:
     return isinstance(session, RnetSession)
 
 
+class Body:
+    """One streamed media response as download() and probe_ranged read it.
+
+    header() relies on the case-insensitive headers of both HTTP session kinds. ``content_length`` is the declared
+    body length, 0 when unknown or encoded.
+    """
+
+    content_length = 0
+
+    def __init__(self, resp: Any) -> None:
+        self.resp = resp
+        self.status_code: int = resp.status_code
+        self.content_encoded = is_content_encoded(self.header("Content-Encoding"))
+
+    def header(self, name: str) -> str | None:
+        return cast("str | None", self.resp.headers.get(name))
+
+    def raise_for_status(self) -> None:
+        self.resp.raise_for_status()
+
+    def read(self) -> bytes:
+        return cast(bytes, self.resp.content)
+
+    def chunks(self, chunk_size: int, racing: Callable[[], bool] | None) -> Iterator[bytes]:
+        """The body as an iterator of chunks; ``racing`` is set only for a segment a hedge may supersede."""
+        raise NotImplementedError
+
+    def close(self) -> None:
+        self.resp.close()
+
+    def unblock(self) -> None:
+        """Make a thread parked in a blocking read of this body return now, where the HTTP session kind allows it.
+
+        A superseded hedge loser can sit in a full-chunk read on a slow connection, and the batch's wait-gated
+        shutdown would otherwise drain that whole read before the merge sweep. rnet exposes no reachable socket.
+        """
+
+
+class RnetBody(Body):
+    def __init__(self, resp: Any) -> None:
+        super().__init__(resp)
+        self.content_length = 0 if self.content_encoded else (resp.content_length or 0)
+
+    def chunks(self, chunk_size: int, racing: Callable[[], bool] | None) -> Iterator[bytes]:
+        return cast(Iterator[bytes], self.resp.stream())
+
+
+class RequestsBody(Body):
+    """A requests body: the raw socket, or iter_content for a content-encoded body or an HTTP session without ``raw``.
+
+    Reading .raw skips urllib3's decoding, so only iter_content gives the decoded bytes of an encoded body.
+    """
+
+    def __init__(self, resp: Any, raw: bool) -> None:
+        super().__init__(resp)
+        self.raw = raw and not self.content_encoded
+        try:
+            self.content_length = 0 if self.content_encoded else int(self.header("Content-Length") or 0)
+        except ValueError:
+            self.content_length = 0
+
+    def chunks(self, chunk_size: int, racing: Callable[[], bool] | None) -> Iterator[bytes]:
+        """read1 (one network arrival per read) only while ``racing()``.
+
+        A superseded loser then sees ``claimed()`` mid-read.
+        """
+        if not self.raw:
+            return cast(Iterator[bytes], self.resp.iter_content(chunk_size=chunk_size))
+        raw = self.resp.raw
+        read1 = getattr(raw, "read1", None)
+        if read1 is not None and racing is not None:
+            read = raw.read
+            return iter(lambda: read1(chunk_size) if racing() else read(chunk_size), b"")
+        return iter(partial(raw.read, chunk_size), b"")
+
+    def unblock(self) -> None:
+        """Shut the socket so a thread parked in a blocking raw read returns now; it ignores a failure."""
+        try:
+            self.resp.raw._fp.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+
+
+class Transport:
+    """One HTTP session kind as the downloader sees it: a media GET with no session retries and no record entry.
+
+    download() keeps its own retries above this seam.
+    """
+
+    def get(self, url: str, **kwargs: Any) -> Body:
+        raise NotImplementedError
+
+
+class RnetTransport(Transport):
+    """An RnetSession: per-request max_retries=0, unrecorded(), and the configured read timeout."""
+
+    def __init__(self, session: Any) -> None:
+        self.session = session
+
+    def get(self, url: str, **kwargs: Any) -> Body:
+        kwargs.setdefault("read_timeout", rnet_read_timeout())
+        from unshackle.core.session import unrecorded
+
+        kwargs.setdefault("max_retries", 0)
+        return RnetBody(unrecorded(self.session, "get", url, stream=True, **kwargs))
+
+
+class RequestsTransport(Transport):
+    """A requests.Session through no_retry_session(); any other session as it is, read with iter_content."""
+
+    def __init__(self, session: Any) -> None:
+        self.raw = is_requests_session(session)
+        self.session = no_retry_session(session) if self.raw else session
+
+    def get(self, url: str, **kwargs: Any) -> Body:
+        kwargs.setdefault("timeout", (CONNECT_TIMEOUT, READ_TIMEOUT))
+        return RequestsBody(self.session.get(url, stream=True, **kwargs), self.raw)
+
+
+def transport_for(session: Any) -> Transport:
+    """The transport for ``session``; a Transport passes through, so a caller or test can supply its own."""
+    if isinstance(session, Transport):
+        return session
+    return RnetTransport(session) if is_rnet_session(session) else RequestsTransport(session)
+
+
 def is_outage(exc: BaseException) -> bool:
     """Whether a failure reached no server: a refused or unreachable connection, or a failed name lookup.
 
@@ -425,7 +651,7 @@ def is_outage(exc: BaseException) -> bool:
     return False
 
 
-def is_content_encoded(value: Optional[str]) -> bool:
+def is_content_encoded(value: str | None) -> bool:
     """
     Whether a Content-Encoding value names any coding other than absent or `identity`.
 
@@ -442,29 +668,23 @@ def probe_ranged(url: str, session: Any, **kwargs: Any) -> tuple[int, bool]:
     if not any(str(k).lower() == "accept-encoding" for k in headers):
         headers["Accept-Encoding"] = "identity"
     rest = {k: v for k, v in kwargs.items() if k != "headers"}
-    if is_rnet_session(session):
-        rest.setdefault("read_timeout", rnet_read_timeout())
-        rest.setdefault("max_retries", 0)
-    else:
-        rest.setdefault("timeout", (CONNECT_TIMEOUT, READ_TIMEOUT))
-        session = no_retry_session(session)
     try:
-        resp = session.get(url, stream=True, headers=headers, **rest)
+        resp = transport_for(session).get(url, headers=headers, **rest)
     except Exception:
         return 0, False
     try:
         if resp.status_code != 206:
             return 0, False
-        if is_content_encoded(resp.headers.get("Content-Encoding") or resp.headers.get("content-encoding")):
+        if resp.content_encoded:
             return 0, False
-        content_range = resp.headers.get("Content-Range") or resp.headers.get("content-range") or ""
+        content_range = resp.header("Content-Range") or ""
         total = content_range.rsplit("/", 1)[-1].strip()
         return (int(total), True) if total.isdigit() else (0, False)
     finally:
         try:
-            declared = int(resp.headers.get("Content-Length") or resp.headers.get("content-length") or 0)
+            declared = int(resp.header("Content-Length") or 0)
             if resp.status_code == 206 and 0 < declared <= PROBE_DRAIN_LIMIT:
-                _ = resp.content
+                resp.read()
         except Exception:
             pass
         try:
@@ -473,98 +693,7 @@ def probe_ranged(url: str, session: Any, **kwargs: Any) -> tuple[int, bool]:
             pass
 
 
-def has_range_header(item: dict[str, Any]) -> bool:
-    """True when a URL item's per-request headers already carry a Range.
-
-    Such an item is itself a byte-range slice of a larger resource (DASH SegmentBase,
-    HLS EXT-X-BYTERANGE). Probing or part-mode would clobber that Range and fetch the
-    wrong bytes, so ranged-parallel strategies must skip these items entirely.
-    """
-    return any(k.lower() == "range" for k in (item.get("headers") or {}))
-
-
-def range_covers_full_body(headers: MutableMapping[str, Any], content_length: int) -> bool:
-    """True when a 200 body is exactly the bytes the item's Range slice asked for.
-
-    A server may ignore Range and answer 200 with the whole resource (RFC 9110
-    permits this). That body is only the right bytes when the slice starts at byte 0
-    and spans exactly the full body. Anything else (open-ended, multi-range, nonzero
-    start, span mismatch) stays fail-closed.
-    """
-    value = str(next((v for k, v in headers.items() if k.lower() == "range"), ""))
-    match = re.fullmatch(r"bytes=(\d+)-(\d+)", value.strip())
-    if not match or content_length <= 0:
-        return False
-    start, end = int(match.group(1)), int(match.group(2))
-    return start == 0 and content_length == end + 1
-
-
-def parse_content_range(value: Any) -> Optional[tuple[int, int, Optional[int]]]:
-    """Parse a 206's ``Content-Range`` into ``(start, end, total)``. Gives None when absent or unparseable.
-
-    ``total`` is None for an unknown complete length (``*``). None fails closed: a caller
-    must not place bytes at an offset it cannot prove the server agreed to.
-    """
-    if isinstance(value, bytes):
-        value = value.decode("latin1", "replace")
-    match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", str(value or "").strip(), re.IGNORECASE)
-    if not match:
-        return None
-    return int(match.group(1)), int(match.group(2)), None if match.group(3) == "*" else int(match.group(3))
-
-
-def parse_content_range_unsatisfied(value: Any) -> Optional[int]:
-    """Parse a 416's ``Content-Range`` into the complete length. Gives None when absent or unknown.
-
-    A 416 answers with ``bytes */N`` (or ``bytes */*``), which the 206 form does not cover.
-    """
-    if isinstance(value, bytes):
-        value = value.decode("latin1", "replace")
-    match = re.fullmatch(r"bytes\s+\*/(\d+)", str(value or "").strip(), re.IGNORECASE)
-    return int(match.group(1)) if match else None
-
-
-def range_clamped_to_end(content_range: tuple[int, int, Optional[int]], slice_end: int) -> bool:
-    """Whether a 206 stops early only because the requested range ends past the resource.
-
-    RFC 9110 clamps a range end at or beyond the complete length to the last byte, so the
-    response still carries the whole slice. Some manifests author such ranges.
-    """
-    _, end, total = content_range
-    return total is not None and end == total - 1 and slice_end >= total
-
-
-def request_range(headers: MutableMapping[str, Any]) -> Optional[tuple[int, Optional[int]]]:
-    """
-    The request's ``Range`` as ``(start, end)``. Gives None when absent or not ``bytes=start-...``.
-
-    ``end`` is None for an open-ended ``bytes=start-``, which the caller cannot hold a
-    response to.
-    """
-    value = str(next((v for k, v in headers.items() if str(k).lower() == "range"), ""))
-    match = re.match(r"bytes=(\d+)-(\d+)?", value.strip())
-    if not match:
-        return None
-    return int(match.group(1)), int(match.group(2)) if match.group(2) else None
-
-
-def force_unblock_stream(stream: Any) -> None:
-    """Best-effort: shut the stream's socket so a thread parked in a blocking read returns now.
-
-    A superseded hedge loser can sit in a full-chunk ``raw.read`` on a slow connection. The
-    batch's wait-gated shutdown (which guarantees that every thread has closed its file before
-    the merge sweep) would otherwise drain that whole slow read. ``socket.shutdown`` makes the
-    read return at once so the loser unwinds and closes its ``.!dev`` handle immediately.
-    Requests/urllib3 only (rnet exposes no reachable socket). This function ignores any failure,
-    and the caller falls back to waiting.
-    """
-    try:
-        stream.raw._fp.fp.raw._sock.shutdown(socket.SHUT_RDWR)
-    except Exception:
-        pass
-
-
-def split_ranges(size: int, max_parts: Optional[int], part_target: int) -> list[tuple[int, int]]:
+def split_ranges(size: int, max_parts: int | None, part_target: int) -> list[tuple[int, int]]:
     """Split ``[0, size)`` into inclusive ``[start, end]`` byte ranges with no gaps or overlaps.
 
     Parts of ~``part_target`` bytes each, at most ``max_parts`` of them when given. Pure, with no I/O, so testable.
@@ -634,6 +763,8 @@ def dispatch_parts(
         f.truncate(total_size)
 
     events: Queue[dict[str, Any]] = Queue()
+    # local to this ranged download: a failed part must not poison the process-global
+    # DOWNLOAD_CANCELLED (which would kill the sequential fallback and sibling tracks)
     abort = threading.Event()
 
     def worker(start: int, end: int) -> None:
@@ -655,7 +786,7 @@ def dispatch_parts(
     yield {"total": total_size}
 
     total_bytes = 0
-    last_report = time.time()
+    last_report = time.monotonic()
     speed_window = SpeedWindow(last_report)
     completed = False
     worker_error = False
@@ -675,11 +806,11 @@ def dispatch_parts(
                 total_bytes += advance
                 yield {"advance": advance}
 
-            now = time.time()
+            now = time.monotonic()
             if now - last_report > 0.5 and total_bytes > 0:
                 rate = speed_window.rate(now, total_bytes)
                 if rate:
-                    yield {"downloaded": f"{filesize.decimal(math.ceil(rate))}/s"}
+                    yield {"downloaded": format_speed(rate)}
                 last_report = now
 
             done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
@@ -704,6 +835,9 @@ def dispatch_parts(
             yield {"advance": advance}
 
         if DOWNLOAD_CANCELLED.is_set() or abort.is_set():
+            # a cross-track cancel makes part workers return silently with partials, so
+            # every future completes without error; finalizing here would strip the .!dev
+            # control file and pass off a hole-filled pre-truncated file as complete
             return
         yield {"file_downloaded": save_path, "written": total_size}
         completed = True
@@ -712,6 +846,9 @@ def dispatch_parts(
         pool.shutdown(wait=False, cancel_futures=True)
         raise
     finally:
+        # abort outlives the shutdown so a leaked part exits at its next check instead of
+        # writing into save_path after the caller moved on; a consumer that abandons the
+        # generator (GeneratorExit) reaches here with abort still unset
         if not completed:
             abort.set()
         pool.shutdown(wait=worker_error, cancel_futures=True)
@@ -722,15 +859,15 @@ def dispatch_parts(
 def download(
     url: str,
     save_path: Path,
-    session: Optional[Any] = None,
+    session: Any | None = None,
     segmented: bool = False,
-    part_offset: Optional[int] = None,
-    part_end: Optional[int] = None,
-    claimed: Optional[Callable[[], bool]] = None,
-    racing: Optional[Callable[[], bool]] = None,
-    abort: Optional[threading.Event] = None,
-    on_retry: Optional[Callable[[Exception], None]] = None,
-    register: Optional[Callable[[Any, bool], None]] = None,
+    part_offset: int | None = None,
+    part_end: int | None = None,
+    claimed: Callable[[], bool] | None = None,
+    racing: Callable[[], bool] | None = None,
+    abort: threading.Event | None = None,
+    on_retry: Callable[[Exception], None] | None = None,
+    register: Callable[[Body, bool], None] | None = None,
     **kwargs: Any,
 ) -> Generator[dict[str, Any], None, None]:
     """
@@ -752,7 +889,7 @@ def download(
         url: Web URL of a file to download.
         save_path: The path to save the file to. If the save path's directory does not
             exist then it will be made automatically.
-        session: A requests.Session or RnetSession to make HTTP requests with.
+        session: A requests.Session or RnetSession to make HTTP requests with, or a Transport.
             RnetSession preserves TLS fingerprinting for services that need it.
         segmented: If downloads are segments or parts of one bigger file.
         part_offset: Byte offset to write at within a pre-allocated file. When set
@@ -777,17 +914,17 @@ def download(
             the ``AdaptiveWorkerController``. The downloader ignores callback errors.
         register: Optional callback ``(stream, active)`` invoked with active=True while the
             downloader reads a response, and with active=False when that read ends. Lets the batch reach
-            a superseded loser's socket to unblock its in-flight read at teardown (see
-            force_unblock_stream) instead of waiting the slow read out.
+            a superseded loser's socket to unblock its in-flight read at teardown (see Body.unblock) instead of
+            waiting the slow read out.
         kwargs: Any extra keyword arguments to pass to the session.get() call. Use this
             for one-time request changes like a header, cookie, or proxy. For example,
             to request Byte-ranges use e.g., `headers={"Range": "bytes=0-128"}`.
     """
-    session = session or Session()
-    if is_requests_session(session):
-        session = no_retry_session(session)
+    transport = transport_for(session or Session())
     part_mode = part_offset is not None and part_end is not None
 
+    # partial data lives at the .!dev name and is renamed into place on completion:
+    # bare save_path = done, bare .!dev = resumable, no per-segment marker files
     tmp_file = save_path.with_name(f"{save_path.name}.!dev")
     if not segmented:
         save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -796,6 +933,7 @@ def download(
     if not part_mode:
         if save_path.exists():
             if tmp_file.exists():
+                # legacy layout: empty marker beside a partial save_path, restart clean
                 tmp_file.unlink()
                 save_path.unlink()
             else:
@@ -804,19 +942,15 @@ def download(
         elif tmp_file.exists():
             resume_offset = tmp_file.stat().st_size
 
-    _time = time.time
-    use_raw = is_requests_session(session)
+    _time = time.monotonic
     item_range = has_range_header(kwargs)
+    mode = Mode.PART if part_mode else Mode.ITEM if item_range else Mode.RESUME
+    part = (part_offset, part_end) if part_offset is not None and part_end is not None else None
 
-    attempts = 1
-    outages = 0
-    failures = 0
+    budget = RetryBudget()
     started = _time()
     written = 0
-    resumes = 0
-    request_limit: Optional[int] = None
-    known_total: Optional[int] = None
-    high_water = 0
+    known_total: int | None = None
     progress_seeded = False
     while True:
         if claimed is not None and claimed():
@@ -829,149 +963,73 @@ def download(
         resume_start = resume_offset
         last_speed_refresh = _time()
 
-        stream: Any = None
+        stream: Body | None = None
         try:
-            use_rnet = is_rnet_session(session)
-
             request_kwargs = dict(kwargs)
-            if use_rnet:
-                request_kwargs.setdefault("read_timeout", rnet_read_timeout())
-                request_kwargs.setdefault("max_retries", 0)
-            else:
-                request_kwargs.setdefault("timeout", (CONNECT_TIMEOUT, READ_TIMEOUT))
             req_headers = dict(request_kwargs.get("headers", {}) or {})
+            # media bytes must arrive unrecoded: transparent CDN (de)compression breaks
+            # Content-Length accounting and is meaningless on ranged requests
             if not any(str(k).lower() == "accept-encoding" for k in req_headers):
                 req_headers["Accept-Encoding"] = "identity"
-            chunk_end: Optional[int] = None
-            if part_mode and part_offset is not None and part_end is not None:
+            # inclusive end of this request when it covers only part of what is left, else None
+            chunk_end: int | None = None
+            if part_mode and part_offset is not None and part_end is not None:  # spelled so mypy narrows
                 req_start = part_offset + written
                 chunk_end = part_end
-                if request_limit is not None and part_end - req_start + 1 > request_limit:
-                    chunk_end = req_start + request_limit - 1
+                if budget.request_limit is not None and part_end - req_start + 1 > budget.request_limit:
+                    chunk_end = req_start + budget.request_limit - 1
                 req_headers["Range"] = f"bytes={req_start}-{chunk_end}"
             elif resume_offset > 0 and not item_range:
                 if (
-                    request_limit is not None
+                    budget.request_limit is not None
                     and known_total is not None
-                    and known_total - resume_offset > request_limit
+                    and known_total - resume_offset > budget.request_limit
                 ):
-                    chunk_end = resume_offset + request_limit - 1
+                    chunk_end = resume_offset + budget.request_limit - 1
                     req_headers["Range"] = f"bytes={resume_offset}-{chunk_end}"
                 else:
                     req_headers["Range"] = f"bytes={resume_offset}-"
             request_kwargs["headers"] = req_headers
 
-            stream = session.get(url, stream=True, **request_kwargs)
+            stream = transport.get(url, **request_kwargs)
 
-            if (not part_mode) and (not item_range) and resume_offset > 0 and stream.status_code == 416:
-                complete = parse_content_range_unsatisfied(
-                    stream.headers.get("Content-Range") or stream.headers.get("content-range")
-                )
+            answer = range_answer(
+                mode,
+                req_headers,
+                stream.status_code,
+                stream.header("Content-Range"),
+                length=stream.content_length,
+                encoded=stream.content_encoded,
+                total=known_total,
+                part=part,
+            )
+            known_total = answer.total
+            if answer.verdict is Verdict.FINISHED:
                 try:
                     stream.close()
                 except Exception:
                     pass
-                if complete == resume_offset and known_total in (None, resume_offset):
-                    if not segmented and not progress_seeded:
-                        progress_seeded = True
-                        yield dict(total=resume_offset)
-                        yield dict(advance=resume_offset)
-                    os.replace(tmp_file, save_path)
-                    yield dict(file_downloaded=save_path, written=resume_offset)
-                    if segmented:
-                        yield dict(advance=1)
-                    break
+                if not segmented and not progress_seeded:
+                    # nothing is read on this path, so the bar has to be seeded here
+                    progress_seeded = True
+                    yield dict(total=resume_offset)
+                    yield dict(advance=resume_offset)
+                os.replace(tmp_file, save_path)
+                yield dict(file_downloaded=save_path, written=resume_offset)
+                if segmented:
+                    yield dict(advance=1)
+                break
+            if answer.verdict is Verdict.RESTART:
                 tmp_file.unlink(missing_ok=True)
-                raise IOError(f"resume from byte {resume_offset} got a 416, complete length {complete}")
+                raise OSError(answer.reason)
 
             stream.raise_for_status()
-
-            resumed = (not part_mode) and (not item_range) and resume_offset > 0 and stream.status_code == 206
-            if resumed:
-                content_range = parse_content_range(
-                    stream.headers.get("Content-Range") or stream.headers.get("content-range")
-                )
-                if content_range is None or content_range[0] != resume_offset:
-                    start, end, total = content_range or (None, None, None)
-                    if start == 0 and total is not None and end == total - 1:
-                        resumed = False
-                        resume_offset = 0
-                    else:
-                        tmp_file.unlink(missing_ok=True)
-                        raise IOError(f"resume from byte {resume_offset} got Content-Range {content_range!r}")
-                elif content_range[2] is not None:
-                    known_total = content_range[2]
-            if (not part_mode) and resume_offset > 0 and not resumed:
+            if answer.verdict is Verdict.REJECT:
+                raise OSError(answer.reason)
+            resumed = answer.verdict is Verdict.APPEND
+            if not part_mode and not resumed:
                 resume_offset = 0
-            if part_mode and part_offset is not None and part_end is not None:
-                if stream.status_code != 206:
-                    raise IOError(f"expected 206 for ranged part, got {stream.status_code}")
-                content_range = parse_content_range(
-                    stream.headers.get("Content-Range") or stream.headers.get("content-range")
-                )
-                if (
-                    content_range is None
-                    or content_range[0] != part_offset + written
-                    or (chunk_end is not None and content_range[1] > chunk_end)
-                    or (content_range[2] is not None and content_range[2] <= part_end)
-                ):
-                    raise IOError(f"part {part_offset}-{part_end} got Content-Range {content_range!r}")
-            if use_rnet:
-                content_encoded = is_content_encoded(
-                    stream.headers.get("Content-Encoding") or stream.headers.get("content-encoding")
-                )
-                content_length = 0 if content_encoded else (stream.content_length or 0)
-            else:
-                content_encoded = is_content_encoded(stream.headers.get("Content-Encoding"))
-                try:
-                    content_length = int(stream.headers.get("Content-Length", "0"))
-                    if content_encoded:
-                        content_length = 0
-                except ValueError:
-                    content_length = 0
-
-            if known_total is None and not part_mode and not item_range and stream.status_code == 200:
-                known_total = content_length or None
-
-            if known_total is None and not part_mode and not item_range and stream.status_code == 206:
-                fresh_range = parse_content_range(
-                    stream.headers.get("Content-Range") or stream.headers.get("content-range")
-                )
-                if fresh_range is not None:
-                    if fresh_range[0] != resume_offset:
-                        raise IOError(f"206 body starts at byte {fresh_range[0]}, expected {resume_offset}")
-                    known_total = fresh_range[2]
-
-            if item_range and not part_mode and stream.status_code != 206:
-                if not (stream.status_code == 200 and range_covers_full_body(req_headers, content_length)):
-                    raise IOError(f"expected 206 for byte-range segment, got {stream.status_code}")
-
-            if item_range and not part_mode and stream.status_code == 206:
-                slice_range = request_range(req_headers)
-                if slice_range is not None:
-                    slice_start, slice_end = slice_range
-                    content_range = parse_content_range(
-                        stream.headers.get("Content-Range") or stream.headers.get("content-range")
-                    )
-                    if (
-                        content_range is None
-                        or content_range[0] != slice_start
-                        or (
-                            slice_end is not None
-                            and content_range[1] != slice_end
-                            and not range_clamped_to_end(content_range, slice_end)
-                        )
-                    ):
-                        raise IOError(
-                            f"byte-range segment got Content-Range {content_range!r}, "
-                            f"expected {slice_start}-{slice_end if slice_end is not None else ''}"
-                        )
-                    if not content_encoded:
-                        content_length = content_range[1] - content_range[0] + 1
-
-            if resumed and content_encoded:
-                tmp_file.unlink(missing_ok=True)
-                raise IOError(f"resume from byte {resume_offset} came back content-encoded")
+            content_length = answer.length
 
             limiter = speed_limiter
             chunk_size = adaptive_chunk_size(content_length)
@@ -981,6 +1039,8 @@ def download(
             total_size = (resume_offset + content_length) if resumed and content_length > 0 else content_length
 
             if not segmented and not part_mode and not progress_seeded:
+                # only the first response of this call sees the true total, and the bytes a
+                # previous run left on disk are progress that the loop below never reports
                 progress_seeded = True
                 if total_size > 0:
                     yield dict(total=total_size)
@@ -995,29 +1055,29 @@ def download(
             else:
                 file_mode = "ab" if resumed else "wb"
                 file_buffering = 1_048_576
+            # non-part downloads write sequentially and must NOT pre-allocate: the resume
+            # offset is derived from the tmp file's size, so preallocating to content_length
+            # would make an interrupted write look fully downloaded and poison the resume
+            # (unsatisfiable Range on retry, silent zero-padded corruption). part_mode still
+            # pre-truncates in dispatch_parts because its workers seek to fixed offsets.
             with open(save_path if part_mode else tmp_file, file_mode, buffering=file_buffering) as f:
-                if part_mode and part_offset is not None:
+                if part_mode and part_offset is not None:  # spelled so mypy narrows
                     f.seek(part_offset + written)
 
                 _write = f.write
 
-                if use_rnet:
-                    chunks = stream.stream()
-                elif use_raw and not content_encoded:
-                    _read1 = getattr(stream.raw, "read1", None) if claimed is not None else None
-                    if _read1 is not None and racing is not None:
-                        _raw_read = stream.raw.read
-                        chunks = iter(lambda: _read1(chunk_size) if racing() else _raw_read(chunk_size), b"")
-                    else:
-                        chunks = iter(lambda: stream.raw.read(chunk_size), b"")
-                else:
-                    chunks = stream.iter_content(chunk_size=chunk_size)
+                chunks = stream.chunks(chunk_size, racing if claimed is not None else None)
 
                 _data_accumulated = 0
                 _bytes_since_yield = 0
                 emit_progress = (not segmented) or part_mode
                 if register is not None:
                     register(stream, True)
+                # finally, not a trailing close: when the consumer abandons this generator it
+                # raises GeneratorExit at a yield, and the leaked stream then holds a
+                # pool_block=True connection forever, plus the .!dev handle on Windows. The
+                # same finally closes a superseded hedge loser, or Windows can't delete its
+                # stray .!dev at merge (WinError 32)
                 try:
                     for chunk in chunks:
                         if DOWNLOAD_CANCELLED.is_set() or (abort is not None and abort.is_set()):
@@ -1039,8 +1099,7 @@ def download(
                                 yield dict(advance=_bytes_since_yield)
                                 _bytes_since_yield = 0
                                 if not part_mode:
-                                    download_speed = math.ceil(_data_accumulated / (time_since or 1))
-                                    yield dict(downloaded=f"{filesize.decimal(download_speed)}/s")
+                                    yield dict(downloaded=format_speed(_data_accumulated / (time_since or 1)))
                                 last_speed_refresh = now
                                 _data_accumulated = 0
 
@@ -1056,19 +1115,26 @@ def download(
 
             aborted = abort is not None and abort.is_set()
             if (DOWNLOAD_CANCELLED.is_set() or aborted) and (not content_length or written < content_length):
+                # cancelled/aborted mid-stream: keep the partial for resume, never finalize,
+                # and skip the size checks below (a short read here is expected, not an error)
                 return
 
-            if part_mode and part_offset is not None and part_end is not None:
+            if part_mode and part_offset is not None and part_end is not None:  # spelled so mypy narrows
                 expected = part_end - part_offset + 1
                 target = expected if chunk_end is None else chunk_end - part_offset + 1
                 if written < target:
-                    raise IOError(f"Failed to read part {part_offset}-{part_end}: got {written}/{expected}")
+                    raise OSError(f"Failed to read part {part_offset}-{part_end}: got {written}/{expected}")
                 if written < expected:
-                    attempts = 1
-                    outages = 0
+                    # this request's sub-range arrived whole; the rest of the part is the next
+                    # request, not a retry, so the attempt budget starts over for it
+                    budget.on_progress()
                     continue
             elif content_length and written < content_length:
-                raise IOError(f"Failed to read {content_length} bytes from the track URI.")
+                # applies to segments too: a connection FIN'd mid-body is a clean EOF, so the
+                # chunk loop ends without raising, so without this check a truncated segment would
+                # finalize as complete and corrupt the merge. content_length==0 (chunked/gzip)
+                # is unknown-length and correctly skips the check.
+                raise OSError(f"Failed to read {content_length} bytes from the track URI.")
 
             if not part_mode:
                 if known_total is not None:
@@ -1077,12 +1143,9 @@ def download(
                     incomplete = written == 0 or (stream.status_code == 206 and not item_range)
                 if incomplete:
                     if resume_offset + written <= resume_start:
-                        raise IOError(f"range from byte {resume_start} returned no bytes past it")
+                        raise OSError(f"range from byte {resume_start} returned no bytes past it")
                     resume_offset += written
-                    if resume_offset > high_water:
-                        high_water = resume_offset
-                        attempts = 1
-                        outages = 0
+                    budget.on_progress(resume_offset)
                     continue
                 os.replace(tmp_file, save_path)
                 yield dict(file_downloaded=save_path, written=resume_offset + written)
@@ -1090,56 +1153,57 @@ def download(
                     yield dict(advance=1)
             break
         except Exception as exc:
-            try:
-                stream.close()
-            except Exception:
-                pass
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            # a superseded loser's error must not retry or kill the batch
             if claimed is not None and claimed():
                 return
-            failures += 1
             cancelled = DOWNLOAD_CANCELLED.is_set() or (abort is not None and abort.is_set())
             outage = stream is None and is_outage(exc)
-            if outage:
-                outages += 1
             disk_error = getattr(exc, "errno", None) in LOCAL_DISK_ERRNOS
-            limit = OUTAGE_ATTEMPTS if outage else MAX_ATTEMPTS
-            if cancelled or disk_error or (outages if outage else attempts) >= limit:
+            if not part_mode and not (cancelled or disk_error):
+                resume_offset = tmp_file.stat().st_size if tmp_file.exists() else 0
+            # a slice item rewrites from scratch, so its cut is never progress
+            progress = written if part_mode else (0 if item_range else resume_offset)
+            verdict = budget.on_failure(
+                exc, outage=outage, progress=progress - secured, item_range=item_range, stop=cancelled or disk_error
+            )
+            if verdict.action is RetryAction.GIVE_UP:
+                # cancel/abort is not an error, but a genuine retry-exhaustion is, so surface it
+                # so the caller fails fast instead of hitting a missing segment at merge time
                 if not cancelled:
-                    exc.add_note(f"{GAVE_UP_NOTE} {failures} failed attempts over {_time() - started:.0f}s")
+                    exc.add_note(f"{GAVE_UP_NOTE} {budget.failures} failed attempts over {_time() - started:.0f}s")
+                    if disk_error:
+                        coded(exc, APIErrorCode.DOWNLOAD_ERROR)
                     raise
                 return
-            if not part_mode:
-                resume_offset = tmp_file.stat().st_size if tmp_file.exists() else 0
-            progress = written if part_mode else (0 if item_range else resume_offset)
-            if progress - secured >= MIN_RESUME_PROGRESS and resumes < MAX_RESUMES:
-                resumes += 1
-                attempts = 0
-                if not item_range:
-                    request_limit = (
-                        REQUEST_CHUNK_SIZE if request_limit is None else max(MIN_REQUEST_CHUNK, request_limit // 2)
-                    )
-            elif on_retry is not None:
+            # only a no-progress failure reaches on_retry, so the adaptive controller does not slow a healthy flow
+            if verdict.action is RetryAction.RETRY and on_retry is not None:
                 try:
                     on_retry(exc)
                 except Exception:
                     pass
-            tries = outages if outage else max(1, attempts)
-            delay = retry_sleep(exc, tries)
             from unshackle.core.session import failure_reason
 
             log_event(
                 "segment_retry",
-                message=f"{failure_reason(exc)}, retry {tries}/{limit - 1} in {delay:.1f}s",
-                context={"file": save_path.name, "failures": failures, "resumes": resumes},
+                message=f"{failure_reason(exc)}, retry {verdict.tries}/{verdict.limit - 1} in {verdict.delay:.1f}s",
+                context={"file": save_path.name, "failures": budget.failures, "resumes": budget.resumes},
             )
             if abort is not None:
-                if abort.wait(delay):
+                # interruptible nap: backoff can reach MAX_BACKOFF, and teardown always
+                # sets the batch abort, so a parked worker must wake and exit at once
+                # instead of stalling shutdown (or the merge) for the full delay
+                if abort.wait(verdict.delay):
                     return
             else:
-                if DOWNLOAD_CANCELLED.wait(delay):
+                # no batch abort on this path, but a cross-track cancel must still wake a
+                # parked worker rather than stall teardown for the full backoff
+                if DOWNLOAD_CANCELLED.wait(verdict.delay):
                     return
-            if not outage:
-                attempts += 1
 
 
 def rebuildable_adapter(adapter: Any) -> bool:
@@ -1156,7 +1220,7 @@ def rebuildable_adapter(adapter: Any) -> bool:
     return type(adapter) in (HTTPAdapter, TimeoutHTTPAdapter)
 
 
-def build_session_spec(session: Optional[Any]) -> Optional[dict[str, Any]]:
+def build_session_spec(session: Any | None) -> dict[str, Any] | None:
     """Picklable spec to rebuild ``session`` in a child process. Gives None when it is not cheaply rebuildable.
 
     Live sessions (sockets, TLS state, threads) cannot cross a process boundary, so each child
@@ -1173,7 +1237,7 @@ def build_session_spec(session: Optional[Any]) -> Optional[dict[str, Any]]:
         spec: dict[str, Any] = {
             "kind": "requests",
             "headers": dict(session.headers),
-            "cookies": session.cookies,
+            "cookies": session.cookies,  # RequestsCookieJar pickles cleanly
             "proxies": dict(session.proxies),
             "trust_env": session.trust_env,
             "params": copy(session.params),
@@ -1194,9 +1258,10 @@ def build_session_spec(session: Optional[Any]) -> Optional[dict[str, Any]]:
             "kind": "rnet",
             "impersonate": name,
             "headers": dict(session.headers),
-            "cookies": session.cookies.snapshot(),
+            "cookies": session.cookies.snapshot(),  # stdlib Cookies pickle with their paths
             "origin_cookies": session.export_origin_cookies(),
             "proxy": session.proxies.get("all") or session.proxies.get("https") or session.proxies.get("http"),
+            "verify": session._client_kwargs.get("verify", True),
         }
     return None
 
@@ -1206,7 +1271,7 @@ def default_max_workers() -> int:
     return min(16, (os.cpu_count() or 1) + 4)
 
 
-def rebuild_session(spec: dict[str, Any], max_workers: int) -> Optional[Any]:
+def rebuild_session(spec: dict[str, Any], max_workers: int) -> Any | None:
     """Reconstruct an HTTP session inside a child process from a spec built by ``build_session_spec``.
 
     ``max_workers`` sizes the connection pool to what this child runs. The rebuilt HTTP session
@@ -1234,7 +1299,7 @@ def rebuild_session(spec: dict[str, Any], max_workers: int) -> Optional[Any]:
     if kind == "rnet":
         from unshackle.core.session import session as make_session
 
-        ns = make_session(spec["impersonate"])
+        ns = make_session(spec["impersonate"], verify=spec.get("verify", True))
         if spec.get("headers"):
             ns.headers.update(spec["headers"])
         ns.cookies.update(spec.get("cookies") or [])
@@ -1242,21 +1307,25 @@ def rebuild_session(spec: dict[str, Any], max_workers: int) -> Optional[Any]:
             ns.proxies.update({"all": spec["proxy"]})
         ns.import_origin_cookies(spec.get("origin_cookies") or {})
         return ns
-    return None
+    return None  # "none": child builds its own Session from the passed headers/cookies/proxy
 
 
 def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
     """Child entry point (top-level so ``spawn`` can pickle it).
 
     Rebuilds the HTTP session, iterates ``requests()`` for its url slice, and relays every event
-    over the shared queue. Errors travel as a ``__mp_error__`` sentinel. This child always sends a
-    ``__mp_done__`` sentinel last, so the parent knows that this child is complete.
+    over the shared queue. Errors travel as a ``__mp_error__`` sentinel with the notes and API error code of the
+    error. This child always sends a ``__mp_done__`` sentinel last, so the parent knows that this child is complete.
     """
     try:
+        # spawn re-imports this module, dropping any timing constants the bench patched in
+        # the parent (--fast-timeouts); the bench relays them via env as "NAME=SECONDS,..."
         overrides = os.environ.get("UNSHACKLE_DL_TIMING_OVERRIDES")
         if overrides:
             for pair in overrides.split(","):
                 name, _, value = pair.partition("=")
+                # only the timing constants the bench relays; a stale/foreign env var
+                # must not be able to rewrite arbitrary module globals in every child
                 if name in ("READ_TIMEOUT", "RETRY_WAIT", "HEDGE_MIN_WAIT"):
                     setattr(sys.modules[__name__], name, float(value))
                 if name == "READ_TIMEOUT":
@@ -1271,6 +1340,9 @@ def mp_worker(queue: Any, kwargs: dict[str, Any]) -> None:
                 "__mp_error__": " ".join(f"{type(exc).__name__}: {exc}".split()),
                 "__mp_traceback__": traceback.format_exc(),
                 "__mp_notes__": [str(note) for note in getattr(exc, "__notes__", ())],
+                "__mp_error_code__": code
+                if isinstance(code := getattr(exc, "error_code", None), APIErrorCode)
+                else None,
             }
         )
     finally:
@@ -1281,14 +1353,15 @@ def download_multiprocess(
     urls: list[Any],
     output_dir: Path,
     filename: str,
-    headers: Optional[MutableMapping[str, Union[str, bytes]]],
-    cookies: Optional[Union[MutableMapping[str, str], CookieJar]],
-    proxy: Optional[str],
+    headers: MutableMapping[str, str | bytes] | None,
+    cookies: MutableMapping[str, str] | CookieJar | None,
+    proxy: str | None,
     max_workers: int,
     adaptive: bool,
     spec: dict[str, Any],
     processes: int,
     debug_logger: Any,
+    skip: Collection[int] = frozenset(),
 ) -> Generator[dict[str, Any], None, None]:
     """Fan segments across spawned children, each running ``requests()`` on a strided slice.
 
@@ -1303,6 +1376,8 @@ def download_multiprocess(
     n = len(urls)
     processes = max(1, min(processes, n))
     per_child_workers = max(1, max_workers // processes)
+    # only the "none" spec relies on headers/cookies/proxy pass-through; a rebuilt session
+    # already carries them and requests() ignores these args when a session is provided
     pass_through = spec["kind"] == "none"
 
     chunks: list[tuple[int, list[Any]]] = []
@@ -1340,6 +1415,7 @@ def download_multiprocess(
             processes=1,
             index_offset=offset,
             index_stride=processes,
+            skip=skip,
             _session_spec=spec,
         )
         p = mp_ctx.Process(target=mp_worker, args=(queue, child_kwargs), daemon=True)
@@ -1347,9 +1423,12 @@ def download_multiprocess(
         procs.append(p)
 
     yield dict(total=n)
+    # the parent drops the advance events of the children, so it counts the skipped files itself
+    if skipped := sum(0 <= index < n for index in skip):
+        yield dict(advance=skipped)
 
     total_bytes = 0
-    start_time = time.time()
+    start_time = time.monotonic()
     last_speed_report = start_time
     speed_window = SpeedWindow(start_time)
     done_count = 0
@@ -1358,6 +1437,8 @@ def download_multiprocess(
     try:
         while done_count < len(procs):
             if DOWNLOAD_CANCELLED.is_set():
+                # cross-track cancel (e.g. a sibling track failed): spawned children carry
+                # their own fresh flag and can't see it, so terminate them like KeyboardInterrupt
                 for p in procs:
                     p.terminate()
                 yield dict(downloaded="[yellow]CANCELLED")
@@ -1366,13 +1447,16 @@ def download_multiprocess(
                 event = queue.get(timeout=0.1)
             except Empty:
                 event = None
+                # a child that dies without its __mp_done__ sentinel (hard crash, OOM/AV kill)
+                # would leave this loop waiting forever. nonzero exitcode means its finally never
+                # ran; a few empty ticks of grace let any feeder-flushed messages arrive first
                 if any(p.exitcode not in (None, 0) for p in procs):
                     dead_ticks += 1
                     if dead_ticks >= 3:
                         for p in procs:
                             p.terminate()
                         codes = [p.exitcode for p in procs]
-                        raise RuntimeError(f"segment download child died without result (exitcodes: {codes})")
+                        raise RuntimeError(f"segment download child died without result (exitcodes: {codes})") from None
             if event is not None:
                 dead_ticks = 0
                 if "__mp_done__" in event:
@@ -1385,12 +1469,17 @@ def download_multiprocess(
                     child_error = RuntimeError(f"segment download child failed: {event['__mp_error__']}")
                     for note in event.get("__mp_notes__", ()):
                         child_error.add_note(note)
+                    if code := event.get("__mp_error_code__"):
+                        coded(child_error, code)
                     raise child_error
                 if "total" in event:
                     continue
                 if "downloaded" in event:
                     continue
                 if "advance" in event:
+                    # children report mixed granularity (segment counts, or raw bytes when a
+                    # length-1 strided chunk routes through the single-file path); the parent
+                    # bar counts segments, so advance=1 is emitted per file_downloaded instead
                     continue
                 written = event.get("written")
                 if written:
@@ -1399,11 +1488,11 @@ def download_multiprocess(
                     yield dict(advance=1)
                 yield event
 
-            now = time.time()
+            now = time.monotonic()
             if now - last_speed_report > 0.5 and total_bytes > 0:
                 rate = speed_window.rate(now, total_bytes)
                 if rate:
-                    yield dict(downloaded=f"{filesize.decimal(math.ceil(rate))}/s")
+                    yield dict(downloaded=format_speed(rate))
                 last_speed_report = now
     except KeyboardInterrupt:
         DOWNLOAD_CANCELLED.set()
@@ -1416,22 +1505,25 @@ def download_multiprocess(
             p.join(timeout=1)
             if p.is_alive():
                 p.terminate()
+                # terminate is async: a dying child can still hold segment handles for a
+                # beat, so wait for the kill to land before the caller cleans up (WinError 32)
                 p.join(timeout=5)
 
 
 def requests(
-    urls: Union[str, dict[str, Any], list[str], list[dict[str, Any]], list[Union[str, dict[str, Any]]]],
+    urls: str | dict[str, Any] | list[str] | list[dict[str, Any]] | list[str | dict[str, Any]],
     output_dir: Path,
     filename: str,
-    headers: Optional[MutableMapping[str, Union[str, bytes]]] = None,
-    cookies: Optional[Union[MutableMapping[str, str], CookieJar]] = None,
-    proxy: Optional[str] = None,
-    max_workers: Optional[int] = None,
-    session: Optional[Any] = None,
+    headers: MutableMapping[str, str | bytes] | None = None,
+    cookies: MutableMapping[str, str] | CookieJar | None = None,
+    proxy: str | None = None,
+    max_workers: int | None = None,
+    session: Any | None = None,
     adaptive: bool = False,
     processes: int = 1,
     index_offset: int = 0,
     index_stride: int = 1,
+    skip: Collection[int] = frozenset(),
 ) -> Generator[dict[str, Any], None, None]:
     """
     Download files with optimized I/O and adaptive chunk sizing.
@@ -1490,6 +1582,8 @@ def requests(
         index_stride: Multiplies each url's enumerate index before ``index_offset`` is
             added, mapping a strided slice (``urls[k::stride]``) back to global indices.
             Internal: set by the multiprocess path, leave at 1 otherwise.
+        skip: The indices of the files an earlier step already holds in another form. This function makes
+            no request for them and counts them as done in one {advance: n}, never as file_downloaded.
     """
     if not urls:
         raise ValueError("urls must be provided and not empty")
@@ -1529,6 +1623,9 @@ def requests(
     if not max_workers:
         max_workers = default_max_workers()
 
+    # A spawned child re-imports this module and would start with no TokenBucket, so the
+    # configured cap would silently stop applying; the cap wins over the fan-out, matching
+    # the speed_limiter gates on the ranged-parallel paths.
     limiter = speed_limiter
     if processes > 1 and len(urls) >= MP_MIN_SEGMENTS and limiter is not None:
         processes = 1
@@ -1540,6 +1637,8 @@ def requests(
                 context={"url_count": len(urls), "speed_limit": limiter.rate},
             )
 
+    # Process fan-out: split a large segment batch across spawned children. Single-URL and small
+    # batches keep the in-process path (a lone file is already parallelized by ranged parts).
     if processes > 1 and len(urls) >= MP_MIN_SEGMENTS:
         spec = build_session_spec(session)
         if spec is not None:
@@ -1555,6 +1654,7 @@ def requests(
                 spec=spec,
                 processes=processes,
                 debug_logger=debug_logger,
+                skip=skip,
             )
             if DOWNLOAD_CANCELLED.is_set():
                 raise DownloadCancelled()
@@ -1567,10 +1667,14 @@ def requests(
                 context={"session_type": type(session).__name__, "url_count": len(urls)},
             )
 
+    # only resolve each URL's extension when the template actually references {ext};
+    # DASH/ISM use "{i}.mp4" (no ext), so this skips a urlparse per segment for them
     needs_ext = any(name == "ext" for _, name, _, _ in Formatter().parse(filename))
+    given = len(urls)
     urls = [
         dict(save_path=save_path, **url) if isinstance(url, dict) else dict(url=url, save_path=save_path)
         for i, url in enumerate(urls)
+        if i * index_stride + index_offset not in skip
         for save_path in [
             output_dir
             / filename.format(
@@ -1579,8 +1683,15 @@ def requests(
             )
         ]
     ]
+    # once per batch; download() skips it for segments
     output_dir.mkdir(parents=True, exist_ok=True)
+    if given > len(urls):
+        yield dict(advance=given - len(urls))
+        if not urls:
+            return
 
+    # Provided sessions may be shared across tracks: don't mutate or remount them. Remounting
+    # drops the service's 429/5xx Retry config and races get_adapter() in other track threads.
     if session is None:
         session = Session()
         if headers:
@@ -1614,9 +1725,9 @@ def requests(
             },
         )
 
-    segmented_batch = len(urls) > 1
+    segmented_batch = given > 1
 
-    if len(urls) == 1:
+    if given == 1:
         url_item = urls[0]
         try:
             ranged_used = False
@@ -1640,6 +1751,8 @@ def requests(
                     except KeyboardInterrupt:
                         raise
                     except Exception as exc:
+                        # the pre-truncated save_path is full-size, so the sequential path would
+                        # read it as already complete: drop it either way, no resume from it
                         save_path = url_item.get("save_path")
                         if save_path:
                             sp = Path(save_path)
@@ -1664,6 +1777,8 @@ def requests(
                                 },
                             )
                         if fatal:
+                            # retrying a 4xx from byte 0 only burns MAX_ATTEMPTS again at
+                            # twice the wall clock
                             raise
             if not ranged_used:
                 yield from download(
@@ -1677,35 +1792,46 @@ def requests(
             raise
     else:
         total_bytes = 0
-        start_time = time.time()
+        start_time = time.monotonic()
         last_speed_report = start_time
         speed_window = SpeedWindow(start_time)
         last_hedge_check = 0.0
-        hedge_median = 0.0
+        hedge_median = 0.0  # cached; recomputed only when seg_durations grows
         hedge_median_len = 0
 
         pool = ThreadPoolExecutor(max_workers=max_workers)
         event_queue: Queue[dict[str, Any]] = Queue()
 
+        # hedging: first finisher claims the segment in seg_done under the lock,
+        # the loser discards its own output and emits nothing
         seg_lock = threading.Lock()
         seg_start: dict[int, float] = {}
         seg_done: set[int] = set()
         seg_durations: list[float] = []
         hedged: set[int] = set()
+        # batch-local cancel, set at teardown: a worker leaked past a no-wait shutdown must
+        # never retry once DOWNLOAD_CANCELLED is cleared for the next track (it would reopen
+        # its .!dev mid-cleanup -> WinError 32)
         batch_abort = threading.Event()
 
-        active_streams: set = set()
+        # streams currently being read, so teardown can unblock a superseded loser parked in a
+        # slow read instead of the wait-gated shutdown draining it (see Body.unblock)
+        active_streams: set[Body] = set()
         active_lock = threading.Lock()
 
-        def register_stream(stream: Any, active: bool) -> None:
+        def register_stream(stream: Body, active: bool) -> None:
             with active_lock:
                 if active:
                     active_streams.add(stream)
                 else:
                     active_streams.discard(stream)
 
+        # start at the cap and adapt downward under CDN pressure: ramping up from a low target
+        # can at best converge to the throughput the cap already gives, so there is nothing to
+        # gain by starting low. error-burst backoff and AIMD recovery still apply from there.
         controller = AdaptiveWorkerController(cap=max_workers, start=max_workers) if adaptive else None
-        on_retry_cb = (lambda _exc: controller.record_error(time.time())) if controller else None
+        # feed CDN error signals (429/timeout/reset) from each retrying segment into the controller
+        on_retry_cb = (lambda _exc: controller.record_error(time.monotonic())) if controller else None
 
         def download_worker(index: int, url_item: dict[str, Any], hedge: bool = False) -> None:
             item = dict(url_item)
@@ -1718,15 +1844,22 @@ def requests(
                 event_queue.put(dict(file_downloaded=save_path, written=save_path.stat().st_size))
                 event_queue.put(dict(advance=1))
                 return
+            # each racer writes to its own target so a loser never touches the final file;
+            # the .!dev suffix keeps strays visible to the manifest parsers' cleanup
             target = save_path.with_name(f"{save_path.name}.{'h' if hedge else 'p'}.!dev")
             if not hedge:
+                # under seg_lock: the hedge scan iterates seg_start.items() on the main
+                # thread, and a first-time key insert during that iteration raises
                 with seg_lock:
-                    seg_start[index] = time.time()
+                    seg_start[index] = time.monotonic()
             for event in download(
                 session=session,
                 segmented=segmented_batch,
                 save_path=target,
                 claimed=lambda: index in seg_done,
+                # read1 only while racing: a hedge racer always races; a primary races once
+                # it has been hedged. `hedged` is read here without seg_lock; CPython set
+                # membership is atomic and a one-iteration stale read is harmless.
                 racing=(lambda: True) if hedge else (lambda: index in hedged),
                 abort=batch_abort,
                 on_retry=on_retry_cb,
@@ -1740,19 +1873,26 @@ def requests(
                             return
                         seg_done.add(index)
                         if not hedge:
-                            seg_durations.append(time.time() - seg_start[index])
+                            seg_durations.append(time.monotonic() - seg_start[index])
                     os.replace(target, save_path)
                     event = dict(event, file_downloaded=save_path)
                 event_queue.put(event)
 
+        # not-yet-submitted segments; adaptive mode meters submission against the controller
+        # target, while fixed mode (adaptive=False) submits every segment upfront
         remaining: deque[tuple[int, dict[str, Any]]] = deque(enumerate(urls))
         pending: set = set()
 
+        # tail boost bookkeeping (adaptive only): indices whose parts are in flight vs
+        # indices probed and left for the normal single-worker path, each decided once
         tail_boosted: set[int] = set()
         tail_skipped: set[int] = set()
         part_aborts: list[threading.Event] = []
 
-        def submit(count: int, only: Optional[set[int]] = None) -> None:
+        def submit(count: int, only: set[int] | None = None) -> None:
+            # only=<set> submits just those indices (used in the tail window to release
+            # segments the boost declined while holding back boost candidates); with no
+            # `only`, submits the leading `count` segments in FIFO order.
             if count <= 0 or not remaining:
                 return
             picked: list[tuple[int, dict[str, Any]]] = []
@@ -1780,8 +1920,11 @@ def requests(
             part_lock: threading.Lock,
             req_kwargs: dict[str, Any],
         ) -> None:
-            failure: Optional[Exception] = None
+            failure: Exception | None = None
             try:
+                # part_mode download writes [start, end] into the pre-truncated target and
+                # emits only byte-`advance`; swallow those, since tail segments report at segment
+                # granularity (advance=1) like every other segment, once on finalize below
                 for _ev in download(
                     url=url,
                     save_path=part_target,
@@ -1794,21 +1937,21 @@ def requests(
                 ):
                     pass
             except BaseException as exc:
-                abort.set()
+                abort.set()  # stop the sibling parts of this segment, and only those
                 if not isinstance(exc, Exception):
-                    raise
+                    raise  # KeyboardInterrupt and friends still end the batch
                 failure = exc
             with part_lock:
                 parts_left[0] -= 1
                 last = parts_left[0] == 0
             if DOWNLOAD_CANCELLED.is_set():
-                return
+                return  # cancelled: keep the partial target for the stray sweep, don't finalize
             if failure is not None or abort.is_set():
                 if last:
                     part_target.unlink(missing_ok=True)
                 if failure is not None:
                     raise TailPartFailed(index) from failure
-                return
+                return  # a sibling part failed; that one reports the segment
             if not last:
                 return
             with seg_lock:
@@ -1816,14 +1959,25 @@ def requests(
                     part_target.unlink(missing_ok=True)
                     return
                 seg_done.add(index)
-                seg_durations.append(time.time() - seg_start[index])
+                seg_durations.append(time.monotonic() - seg_start[index])
             os.replace(part_target, save_path)
             event_queue.put(dict(file_downloaded=save_path, written=size))
             event_queue.put(dict(advance=1))
 
         def maybe_tail_boost(target: int) -> None:
+            # Tail boost: near the end, split the few not-yet-started segments across idle
+            # workers with intra-segment range parts so aggregate throughput doesn't collapse
+            # to (few segments)x(per-connection speed). Only not-yet-started segments in
+            # `remaining` are boosted (never mid-flight ones) to avoid entangling the main
+            # loop; gated behind adaptive, though it could be decoupled from the controller.
+            # Engage on idle capacity so the boost fires despite `remaining` draining in strides
+            # of the worker target; probe at most TAIL_BOOST_MAX_PER_CYCLE per cycle so a run of
+            # blocking range probes can't stall the drain loop.
             if DOWNLOAD_CANCELLED.is_set() or not tail_boost_engages(len(remaining), len(pending), target):
                 return
+            # completed segments predict the tail's sizes: below the min every probe would
+            # decline anyway, and at real-CDN RTT those sequential probes cost seconds on the
+            # main loop, so skip probing and release the tail through the normal path
             if seg_done and (total_bytes / len(seg_done)) < TAIL_BOOST_MIN_SEGMENT_SIZE:
                 tail_skipped.update(index for index, _ in remaining)
                 return
@@ -1841,24 +1995,26 @@ def requests(
                 if save_path.exists():
                     tail_skipped.add(index)
                     continue
-                if has_range_header(item):
+                if has_range_header(item):  # byte-range slice; part-mode would clobber its Range
                     tail_skipped.add(index)
                     continue
                 req_kwargs = {k: v for k, v in item.items() if k != "url"}
                 size, supports_ranges = probe_ranged(item["url"], session, **req_kwargs)
                 parts = plan_tail_parts(size, spare) if supports_ranges else []
                 if not parts:
-                    tail_skipped.add(index)
+                    tail_skipped.add(index)  # no ranges / too small / no capacity -> normal path
                     continue
                 try:
                     remaining.remove((index, url_item))
                 except ValueError:
                     tail_skipped.add(index)
                     continue
+                # distinct .tp.!dev target so an interrupted boost never collides with the
+                # normal worker's .p.!dev; the .!dev suffix keeps the stray visible to cleanup
                 part_target = save_path.with_name(f"{save_path.name}.tp.!dev")
                 with open(part_target, "wb") as f:
                     f.truncate(size)
-                seg_start[index] = time.time()
+                seg_start[index] = time.monotonic()
                 tail_boosted.add(index)
                 abort = threading.Event()
                 part_aborts.append(abort)
@@ -1886,7 +2042,7 @@ def requests(
         queue_depth = submission_window(max_workers)
 
         if controller:
-            submit(controller.update(time.time(), len(remaining)))
+            submit(controller.update(time.monotonic(), len(remaining)))
         else:
             submit(queue_depth)
 
@@ -1907,7 +2063,7 @@ def requests(
                     if written:
                         total_bytes += written
                         if controller:
-                            controller.record_bytes(written, time.time())
+                            controller.record_bytes(written, time.monotonic())
                     yield event
 
                 if pending_advance > 0:
@@ -1917,7 +2073,7 @@ def requests(
                 if DOWNLOAD_CANCELLED.is_set():
                     remaining.clear()
 
-                now = time.time()
+                now = time.monotonic()
 
                 target = max_workers
                 if controller:
@@ -1936,14 +2092,16 @@ def requests(
                     if controller:
                         rolling = controller.speed(now)
                         if rolling > 0:
-                            yield dict(downloaded=f"{filesize.decimal(math.ceil(rolling))}/s")
+                            yield dict(downloaded=format_speed(rolling))
                             last_speed_report = now
                     elif total_bytes > 0:
                         rate = speed_window.rate(now, total_bytes)
                         if rate:
-                            yield dict(downloaded=f"{filesize.decimal(math.ceil(rate))}/s")
+                            yield dict(downloaded=format_speed(rate))
                         last_speed_report = now
 
+                # hedge stuck segments once spare workers exist within the active target;
+                # throttled to ~0.5s and median recomputed only when seg_durations grows
                 if (
                     len(pending) < target
                     and seg_durations
@@ -1952,7 +2110,7 @@ def requests(
                     and not DOWNLOAD_CANCELLED.is_set()
                 ):
                     last_hedge_check = now
-                    cur_len = len(seg_durations)
+                    cur_len = len(seg_durations)  # atomic read; appended under seg_lock by workers
                     if cur_len != hedge_median_len:
                         hedge_median = statistics.median(seg_durations)
                         hedge_median_len = cur_len
@@ -1963,13 +2121,14 @@ def requests(
                             for i, started in seg_start.items()
                             if i not in seg_done
                             and i not in hedged
-                            and i not in tail_boosted
+                            and i not in tail_boosted  # boosted segments are already range-split
                             and now - started > threshold
                         ]
                     for i in stuck[: target - len(pending)]:
                         hedged.add(i)
                         pending.add(pool.submit(download_worker, i, urls[i], True))
 
+                # all segments claimed; superseded losers exit via their claimed() check
                 if len(seg_done) == len(urls):
                     break
 
@@ -2008,14 +2167,23 @@ def requests(
             yield dict(downloaded="[yellow]CANCELLED")
             raise
         finally:
+            # losers must close their handles before merge sweeps *.!dev (WinError 32);
+            # no wait on cancel/fail: the merge below never runs and workers may be blocked
+            # in reads. The caller's own cleanup does still sweep on failure, so a worker
+            # parked in a read can briefly hold a handle there (Windows).
+            # batch_abort outlives the shutdown so a leaked worker exits at its next
+            # arrival/timeout instead of retrying after the global flag is cleared
             batch_abort.set()
             for part_abort in part_aborts:
                 part_abort.set()
+            # batch_abort is set, so a loser whose read we unblock here sees it and exits without
+            # retrying; unblock only on the success path (the wait below still guarantees handles
+            # are released before merge sweeps). rnet streams have no reachable socket -> no-op.
             if not DOWNLOAD_CANCELLED.is_set():
                 with active_lock:
                     losers = list(active_streams)
                 for stream in losers:
-                    force_unblock_stream(stream)
+                    stream.unblock()
             pool.shutdown(wait=not DOWNLOAD_CANCELLED.is_set(), cancel_futures=True)
 
         while True:
@@ -2034,10 +2202,9 @@ def requests(
 
         if pending_advance > 0:
             yield dict(advance=pending_advance)
-        elapsed = time.time() - start_time
+        elapsed = time.monotonic() - start_time
         if elapsed > 0 and total_bytes > 0:
-            download_speed = math.ceil(total_bytes / elapsed)
-            yield dict(downloaded=f"{filesize.decimal(download_speed)}/s")
+            yield dict(downloaded=format_speed(total_bytes / elapsed))
 
     if DOWNLOAD_CANCELLED.is_set():
         raise DownloadCancelled()

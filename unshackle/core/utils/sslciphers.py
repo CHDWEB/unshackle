@@ -1,5 +1,5 @@
 import ssl
-from typing import Any, Optional
+from typing import Any
 
 from requests.adapters import HTTPAdapter
 
@@ -46,7 +46,7 @@ class SSLCiphers(HTTPAdapter):
 
     __attrs__ = [*HTTPAdapter.__attrs__, "_ssl_context"]
 
-    def __init__(self, cipher_list: Optional[str] = None, security_level: int = 0, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, cipher_list: str | None = None, security_level: int = 0, *args: Any, **kwargs: Any) -> None:
         if cipher_list:
             if not isinstance(cipher_list, str):
                 raise TypeError(f"Expected cipher_list to be a str, not {cipher_list!r}")
@@ -58,12 +58,13 @@ class SSLCiphers(HTTPAdapter):
             raise ValueError(f"The security_level must be a value between 0 and 5, not {security_level}")
 
         if not cipher_list:
+            # cpython's default cipher list differs to Python-requests cipher list
             cipher_list = "DEFAULT"
 
         cipher_list += f":@SECLEVEL={security_level}"
 
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
+        ctx.check_hostname = False  # For some reason this is needed to avoid a verification error
         ctx.set_ciphers(cipher_list)
 
         self._ssl_context = ctx

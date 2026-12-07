@@ -7,15 +7,16 @@ import zlib
 from datetime import datetime
 from os import stat_result
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 import jsonpickle
 import jwt
 
 from unshackle.core.config import config
 
-EXP_T = Union[datetime, str, int, float]
+EXP_T = datetime | str | int | float
 
+# A number below this is seconds until expiration; at or above it, a unix timestamp (2001-09-09 onwards).
 ABSOLUTE_TIMESTAMP_MIN = 1_000_000_000
 
 
@@ -25,11 +26,11 @@ class Cacher:
     def __init__(
         self,
         service_tag: str,
-        key: Optional[str] = None,
-        version: Optional[int] = 1,
-        data: Optional[Any] = None,
-        expiration: Optional[datetime] = None,
-        route: Optional[tuple[tuple[str, ...], str]] = None,
+        key: str | None = None,
+        version: int | None = 1,
+        data: Any | None = None,
+        expiration: datetime | None = None,
+        route: tuple[tuple[str, ...], str] | None = None,
     ) -> None:
         """``route`` is ``(prefixes, tag)``: a cache key that starts with one of ``prefixes`` lives under ``tag``."""
         self.service_tag = service_tag
@@ -78,6 +79,7 @@ class Cacher:
             if calculated != checksum:
                 raise ValueError(f"Cache payload checksum mismatch: {checksum} != calculated {calculated}")
             cache.data = data["data"]
+            # The pickled `expiration` is local wall-clock and only right in the zone that wrote it.
             expires_at = data.get("expires_at")
             cache.expiration = datetime.fromtimestamp(expires_at) if expires_at is not None else data["expiration"]
             cache.version = data["version"]
@@ -85,7 +87,7 @@ class Cacher:
                 raise ValueError(f"The {self.service_tag} {key} cache is outdated, delete {cache.path}")
         return cache
 
-    def set(self, data: Any, expiration: Optional[EXP_T] = None) -> Any:
+    def set(self, data: Any, expiration: EXP_T | None = None) -> Any:
         """
         Set the cached data of the service by cache key.
         :param data: absolutely anything including None.
@@ -97,7 +99,7 @@ class Cacher:
 
         if expiration is None:
             try:
-                expiration = jwt.decode(self.data, options={"verify_signature": False})["exp"]
+                expiration = jwt.decode(self.data, options={"verify_signature": False}).get("exp")
             except jwt.DecodeError:
                 pass
 
@@ -112,6 +114,7 @@ class Cacher:
         payload["crc32"] = zlib.crc32(jsonpickle.dumps(payload).encode("utf8"))
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # a reader must never see a half-written file; Windows refuses to replace a file a reader holds open
         target = (
             self.path
             if os.name == "nt"
@@ -146,12 +149,13 @@ class Cacher:
             except ValueError:
                 timestamp = float(str(timestamp))
         if isinstance(timestamp, datetime):
+            # naive local time is the one form every consumer of `expiration` can do arithmetic with
             return timestamp.astimezone().replace(tzinfo=None) if timestamp.tzinfo else timestamp
         try:
-            if len(str(abs(int(timestamp)))) == 13:
+            if len(str(abs(int(timestamp)))) == 13:  # JS-style timestamp
                 timestamp /= 1000
             if timestamp < ABSOLUTE_TIMESTAMP_MIN:
                 timestamp += time.time()
             return datetime.fromtimestamp(timestamp)
         except (ValueError, OverflowError, OSError):
-            raise ValueError(f"Unrecognized Timestamp value {timestamp!r}")
+            raise ValueError(f"Unrecognized Timestamp value {timestamp!r}") from None

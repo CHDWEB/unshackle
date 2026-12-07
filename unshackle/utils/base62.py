@@ -45,11 +45,14 @@ def encodebytes(barray: bytes, charset: str = CHARSET_DEFAULT) -> str:
             break
         leading_zeros_count += 1
 
+    # Encode the leading zeros as "0" followed by a character indicating the count.
+    # This pattern may occur several times if there are many leading zeros.
     n, r = divmod(leading_zeros_count, len(charset) - 1)
     zero_padding = f"0{charset[-1]}" * n
     if r:
         zero_padding += f"0{charset[r]}"
 
+    # Special case: the input is empty, or is entirely null bytes.
     if leading_zeros_count == len(barray):
         return zero_padding
 
@@ -102,12 +105,12 @@ def value(ch: str, charset: str) -> int:
     try:
         return charset.index(ch)
     except ValueError:
-        raise ValueError("base62: Invalid character (%s)" % ch)
+        raise ValueError(f"base62: Invalid character ({ch})") from None
 
 
 def check_type(value: object, expected_type: type) -> None:
     """Checks if the input is in an appropriate type."""
 
     if not isinstance(value, expected_type):
-        msg = "Expected {} object, not {}".format(expected_type, value.__class__.__name__)
+        msg = f"Expected {expected_type} object, not {value.__class__.__name__}"
         raise TypeError(msg)

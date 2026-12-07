@@ -1,7 +1,8 @@
 import re
+from collections.abc import Callable, Sequence
 from datetime import date, timedelta
 from enum import Enum
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any
 
 import click
 from click.shell_completion import CompletionItem
@@ -35,7 +36,7 @@ class VideoCodecChoice(click.Choice):
 
         super().__init__(list(self._name_to_codec), case_sensitive=False)
 
-    def convert(self, value: Any, param: Optional[click.Parameter] = None, ctx: Optional[click.Context] = None) -> Any:
+    def convert(self, value: Any, param: click.Parameter | None = None, ctx: click.Context | None = None) -> Any:
         if not value:
             return None
         if isinstance(value, self.codec_enum):
@@ -57,9 +58,7 @@ class MultipleVideoCodecChoice(VideoCodecChoice):
 
     name = "multiple_video_codec_choice"
 
-    def convert(
-        self, value: Any, param: Optional[click.Parameter] = None, ctx: Optional[click.Context] = None
-    ) -> list[Any]:
+    def convert(self, value: Any, param: click.Parameter | None = None, ctx: click.Context | None = None) -> list[Any]:
         if not value:
             return []
         if isinstance(value, list):
@@ -94,7 +93,7 @@ class SubtitleCodecChoice(click.Choice):
         aliases = {}
 
         for codec in codec_enum:
-            choices.append(codec.name.lower())
+            choices.append(codec.name.lower())  # e.g., "subrip", "webvtt"
 
             value_lower = codec.value.lower()
 
@@ -136,8 +135,8 @@ class SubtitleCodecChoice(click.Choice):
         super().__init__(choices, case_sensitive=False)
 
     def convert(
-        self, value: Any, param: Optional[click.Parameter] = None, ctx: Optional[click.Context] = None
-    ) -> Union[Subtitle.Codec, str, None]:
+        self, value: Any, param: click.Parameter | None = None, ctx: click.Context | None = None
+    ) -> Subtitle.Codec | str | None:
         if not value:
             return None
 
@@ -164,14 +163,15 @@ class ContextData:
         config: dict,
         cdm: Any,
         proxy_providers: list,
-        profile: Optional[str] = None,
+        profile: str | None = None,
         cdm_entry: bool = False,
-        cdm_for: Optional[Callable[[str, Optional[int]], Any]] = None,
+        cdm_for: Callable[[str, int | None], Any] | None = None,
     ) -> None:
         self.config = config
         self.cdm = cdm
         self.proxy_providers = proxy_providers
         self.profile = profile
+        # True when the service's own entry in the cdm config named the loaded device
         self.cdm_entry = cdm_entry
         self.cdm_for = cdm_for
 
@@ -206,7 +206,7 @@ class SeasonRange(click.ParamType):
             self.fail(f"Invalid range, a date range cannot span more than {self.MAX_DATE_SPAN} days: {token}")
         return [(left + timedelta(days=i)).isoformat() for i in range(span)]
 
-    def token_sides(self, match: re.Match) -> tuple[int, Optional[int], Optional[int]]:
+    def token_sides(self, match: re.Match) -> tuple[int, int | None, int | None]:
         """Read one side of a token as (season, episode, part), episode/part None when absent.
 
         A music disc x track token shares this (season, episode, part) space, disc reading
@@ -273,6 +273,7 @@ class SeasonRange(click.ParamType):
             exclude = token.startswith("-")
             if exclude:
                 token = token[1:]
+            # dates carry their own '-' separators, so they must be read before the range split
             date_match = self.DATE_TOKEN.match(token)
             if date_match:
                 (computed if not exclude else exclusions).extend(self.parse_date_token(token, date_match))
@@ -281,6 +282,8 @@ class SeasonRange(click.ParamType):
             if len(parsed) > 2:
                 self.fail(f"Invalid token, only a left and right range is acceptable: {token}")
             if len(parsed) == 1:
+                # the same match object is read with different per-side defaults, so a bare
+                # S01 spans from MIN_EPISODE to MAX_EPISODE
                 parsed.append(parsed[0])
             if any(x is None for x in parsed):
                 self.fail(f"Invalid token, syntax error occurred: {token}")
@@ -311,25 +314,36 @@ class SeasonRange(click.ParamType):
                     (computed if not exclude else exclusions).append(f"{s}x{e}")
         for exclusion in exclusions:
             if "." in exclusion:
-                computed.append(f"!{exclusion}")
+                computed.append(f"!{exclusion}")  # base key stays; resolved at match time
             else:
+                # a base exclusion must drop that episode's part keys too, or they still match
                 prefix = f"{exclusion}."
                 computed = [k for k in computed if k != exclusion and not k.startswith(prefix)]
         return list(set(computed))
 
+    PARSED_KEY = re.compile(r"^!?(0|[1-9]\d*)x(0|[1-9]\d*)(\.[1-9]\d?)?$")
+
     def convert(
-        self, value: str, param: Optional[click.Parameter] = None, ctx: Optional[click.Context] = None
+        self, value: str | list, param: click.Parameter | None = None, ctx: click.Context | None = None
     ) -> list[str]:
-        return self.parse_tokens(*re.split(r"\s*[,;]\s*", value))
+        """Parse a comma or semicolon separated string, or a list of tokens; parsed keys such as ``!1x2.3`` pass."""
+        tokens = re.split(r"\s*[,;]\s*", value) if isinstance(value, str) else value
+        if not isinstance(tokens, list) or not all(isinstance(t, str) for t in tokens):
+            self.fail("expected a string or a list of strings", param, ctx)
+        if all(self.PARSED_KEY.match(t) for t in tokens):
+            return list(tokens)
+        return self.parse_tokens(*tokens)
 
 
 class LanguageRange(click.ParamType):
     name = "lang_range"
 
     def convert(
-        self, value: Union[str, list], param: Optional[click.Parameter] = None, ctx: Optional[click.Context] = None
+        self, value: str | list, param: click.Parameter | None = None, ctx: click.Context | None = None
     ) -> list[str]:
         if isinstance(value, list):
+            if not all(isinstance(v, str) for v in value):
+                self.fail(f"{value!r} is not a list of language strings", param, ctx)
             return value
         if not value:
             return []
@@ -341,9 +355,9 @@ class QualityList(click.ParamType):
 
     def convert(
         self,
-        value: Union[str, int, Sequence[Union[str, int]]],
-        param: Optional[click.Parameter] = None,
-        ctx: Optional[click.Context] = None,
+        value: str | int | Sequence[str | int],
+        param: click.Parameter | None = None,
+        ctx: click.Context | None = None,
     ) -> list[int]:
         if not value:
             return []
@@ -393,7 +407,7 @@ class AudioCodecList(click.ParamType):
     def get_metavar(self, *args: Any, **kwargs: Any) -> str:
         return f"[{'|'.join(self.choices)}]"
 
-    def convert(self, value: Any, param: Optional[click.Parameter] = None, ctx: Optional[click.Context] = None) -> list:
+    def convert(self, value: Any, param: click.Parameter | None = None, ctx: click.Context | None = None) -> list:
         if not value:
             return []
         if isinstance(value, self.codec_enum):
@@ -414,7 +428,7 @@ class AudioCodecList(click.ParamType):
                 codecs.append(self._name_to_codec[key])
             else:
                 self.fail(f"'{val}' is not valid. Choices: {', '.join(sorted(self.choices))}", param, ctx)
-        return list(dict.fromkeys(codecs))
+        return list(dict.fromkeys(codecs))  # Remove duplicates, preserve order
 
     def shell_complete(self, ctx: click.Context, param: click.Parameter, incomplete: str) -> list[CompletionItem]:
         """
@@ -442,9 +456,7 @@ class MultipleChoice(click.Choice):
     def __repr__(self) -> str:
         return f"MultipleChoice({list(self.choices)})"
 
-    def convert(
-        self, value: Any, param: Optional[click.Parameter] = None, ctx: Optional[click.Context] = None
-    ) -> list[Any]:
+    def convert(self, value: Any, param: click.Parameter | None = None, ctx: click.Context | None = None) -> list[Any]:
         if not value:
             return []
         if isinstance(value, str):
@@ -488,13 +500,13 @@ class SlowDelayRange(click.ParamType):
 
     name = "delay_range"
 
-    def convert(
-        self, value: Any, param: Optional[click.Parameter], ctx: Optional[click.Context]
-    ) -> Optional[tuple[int, int]]:
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> tuple[int, int] | None:
         if isinstance(value, tuple):
             return value
         if isinstance(value, bool):
             return (60, 120) if value else None
+        if isinstance(value, list) and len(value) == 2:
+            value = f"{value[0]}-{value[1]}"
 
         match = re.match(r"^(\d+)-(\d+)$", str(value))
         if not match:
@@ -514,9 +526,7 @@ class SampleRange(click.ParamType):
 
     name = "sample_range"
 
-    def convert(
-        self, value: Any, param: Optional[click.Parameter], ctx: Optional[click.Context]
-    ) -> Optional[tuple[int, int]]:
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> tuple[int, int] | None:
         if isinstance(value, bool):
             return DEFAULT_SAMPLE if value else None
         if isinstance(value, (list, tuple)) and len(value) == 2:

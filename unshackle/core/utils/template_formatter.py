@@ -79,7 +79,9 @@ class TemplateFormatter:
                         safe_value = str(value).strip()
                         result = result.replace(placeholder, safe_value)
                     else:
-
+                        # Remove the placeholder and consume the adjacent separator on one side
+                        # e.g. "{disc?}-{track}" → "{track}" when disc is empty
+                        # e.g. "{title}.{edition?}.{quality}" → "{title}.{quality}" when edition is empty
                         def remove_conditional(m: re.Match) -> str:
                             s = m.group(0)
                             has_left = s[0] in ".- "
@@ -106,9 +108,10 @@ class TemplateFormatter:
                     result = result.replace(placeholder, safe_value)
 
             result = re.sub(r"\.{2,}", ".", result)
-            result = re.sub(r"\.-", "-", result)
+            result = re.sub(r"\.-", "-", result)  # Remove dots before dashes (for dot-based templates)
             result = re.sub(r"[\.\s]+([)\]])", r"\1", result)
             result = re.sub(r"\(\s*\)|\[\s*\]", "", result)
+            # bracket removal is what creates neighbouring separators, so collapse after it
             result = re.sub(r"\s{2,}", " ", result)
             result = re.sub(r"(?:-\s*)+-", "-", result)
             result = re.sub(r"^[\.\s\-]+|[\.\s\-]+$", "", result)
@@ -147,19 +150,3 @@ class TemplateFormatter:
                 missing.append(var_name)
 
         return len(missing) == 0, missing
-
-    def get_required_variables(self) -> list[str]:
-        """Get list of required (non-conditional) variables."""
-        required = []
-        for variable in self.variables:
-            if not variable.endswith("?"):
-                required.append(variable)
-        return required
-
-    def get_optional_variables(self) -> list[str]:
-        """Get list of optional (conditional) variables."""
-        optional = []
-        for variable in self.variables:
-            if variable.endswith("?"):
-                optional.append(variable[:-1])
-        return optional

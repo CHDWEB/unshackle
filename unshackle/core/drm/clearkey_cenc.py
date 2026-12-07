@@ -2,20 +2,24 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, Union
+from typing import Any
 from uuid import UUID
 
+import click
 from requests import Session
 
 from unshackle.core.config import config
 from unshackle.core.drm import key_args as drm_key_args
 from unshackle.core.drm.decrypters import decrypt_cenc, mp4decrypt, shaka_decrypt
+from unshackle.core.remote_protocol import APIErrorCode
 from unshackle.core.utilities import log_event
 from unshackle.core.utils import run_proxy
 
 
 def b64url_encode_nopad(data: bytes) -> str:
+    # W3C EME uses base64url without padding for key IDs and key values
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
@@ -35,9 +39,9 @@ class ClearKeyCENC:
 
     def __init__(
         self,
-        kids: Iterable[Union[UUID, str, bytes]],
-        laurl: Optional[str] = None,
-        content_keys: Optional[dict[UUID, str]] = None,
+        kids: Iterable[UUID | str | bytes],
+        laurl: str | None = None,
+        content_keys: dict[UUID, str] | None = None,
         **kwargs: Any,
     ) -> None:
         kid_list: list[UUID] = []
@@ -53,28 +57,20 @@ class ClearKeyCENC:
             raise ClearKeyCENC.Exceptions.KIDNotFound("No Key ID was provided.")
 
         self.kids: list[UUID] = kid_list
-        self.laurl: Optional[str] = laurl
+        self.laurl: str | None = laurl
         self.content_keys: dict[UUID, str] = dict(content_keys or {})
         self.data: dict = kwargs or {}
 
     @property
-    def kid(self) -> Optional[UUID]:
+    def kid(self) -> UUID | None:
         """Get first Key ID, if any."""
         return next(iter(self.kids), None)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialise this DRM instance for export/import (KIDs + license URL).
+        """This DRM in the export form; see ``wire.drm_to_dict``."""
+        from unshackle.core.wire import drm_to_dict
 
-        unshackle stores the content keys once at the export's track level, and does not
-        duplicate them here.
-        """
-        data: dict[str, Any] = {
-            "system": "ClearKeyCENC",
-            "kids": [kid.hex for kid in self.kids],
-        }
-        if self.laurl:
-            data["laurl"] = self.laurl
-        return data
+        return drm_to_dict(self)
 
     def get_license_challenge(self) -> bytes:
         """Assemble the W3C EME ClearKey JSON license request for the unkeyed KIDs."""
@@ -82,7 +78,7 @@ class ClearKeyCENC:
         request = {"kids": [b64url_encode_nopad(kid.bytes) for kid in kids], "type": "temporary"}
         return json.dumps(request).encode("utf8")
 
-    def get_content_keys(self, *, licence: Callable, session: Optional[Session] = None) -> None:
+    def get_content_keys(self, *, licence: Callable, session: Session | None = None) -> None:
         """
         Get Content Keys for this DRM Instance from a ClearKey license server.
 
@@ -145,6 +141,8 @@ class ClearKeyCENC:
             kid = UUID(bytes=b64url_decode(kid_b64))
             key = b64url_decode(key_b64)
             if len(key) != 16:
+                # A CENC content key is always 16 bytes; a wrong-length key would make the
+                # external tool fail opaquely. Skip it rather than pass it through.
                 log_event(
                     "drm_license_warning",
                     level="WARNING",
@@ -174,7 +172,7 @@ class ClearKeyCENC:
         """Decrypt the file at ``path`` in place with this track's ClearKey (standard CENC) content keys."""
         decrypt_cenc(self, path, "ClearKeyCENC")
 
-    def mp4decrypt_key_args(self, track_kids: Optional[dict[int, UUID]] = None) -> list[str]:
+    def mp4decrypt_key_args(self, track_kids: dict[int, UUID] | None = None) -> list[str]:
         """Build the mp4decrypt --key arguments for every content key, and by track ID for each ``track_kids`` KID."""
         key_args = []
         for kid, key in self.content_keys.items():
@@ -188,20 +186,25 @@ class ClearKeyCENC:
     def decrypt_with_shaka_packager(self, path: Path) -> None:
         """Decrypt with shaka-packager."""
         keys = ",".join(
-            "label={}:key_id={}:key={}".format(i, kid.hex, key.lower())
-            for i, (kid, key) in enumerate(self.content_keys.items())
+            f"label={i}:key_id={kid.hex}:key={key.lower()}" for i, (kid, key) in enumerate(self.content_keys.items())
         )
-        shaka_decrypt(path, keys, "ClearKey")
+        shaka_decrypt(path, keys)
 
     class Exceptions:
         class KIDNotFound(Exception):
             """KID (Encryption Key ID) was not found."""
 
-        class CEKNotFound(Exception):
+            error_code = APIErrorCode.DRM_ERROR
+
+        class CEKNotFound(click.ClickException):
             """CEK (Content Encryption Key) for KID was not found in License."""
 
-        class EmptyLicense(Exception):
+            error_code = APIErrorCode.DRM_ERROR
+
+        class EmptyLicense(click.ClickException):
             """License returned no Content Encryption Keys."""
+
+            error_code = APIErrorCode.DRM_ERROR
 
 
 __all__ = ("ClearKeyCENC",)

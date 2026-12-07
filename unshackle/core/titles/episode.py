@@ -1,8 +1,9 @@
 import re
 from abc import ABC
 from collections import Counter
+from collections.abc import Collection, Iterable
 from datetime import date, datetime
-from typing import Any, Collection, Iterable, Optional, Union
+from typing import Any
 
 from langcodes import Language
 from pymediainfo import MediaInfo
@@ -17,8 +18,10 @@ from unshackle.core.utils.template_formatter import TemplateFormatter, detect_sp
 
 
 class Episode(Title):
-    part: Optional[int] = None
-    absolute: Optional[int] = None
+    # class-level defaults so Episodes restored from an older title cache read as part-less,
+    # without an absolute number and not as sport
+    part: int | None = None
+    absolute: int | None = None
     sport: bool = False
 
     def __init__(
@@ -26,16 +29,16 @@ class Episode(Title):
         id_: Any,
         service: type,
         title: str,
-        season: Union[int, str],
-        number: Union[int, str],
-        name: Optional[str] = None,
-        year: Optional[Union[int, str]] = None,
-        language: Optional[Union[str, Language]] = None,
-        data: Optional[Any] = None,
-        description: Optional[str] = None,
-        air_date: Optional[Union[date, str]] = None,
-        part: Optional[Union[int, str]] = None,
-        absolute: Optional[Union[int, str]] = None,
+        season: int | str,
+        number: int | str,
+        name: str | None = None,
+        year: int | str | None = None,
+        language: str | Language | None = None,
+        data: Any | None = None,
+        description: str | None = None,
+        air_date: date | str | None = None,
+        part: int | str | None = None,
+        absolute: int | str | None = None,
         sport: bool = False,
     ) -> None:
         super().__init__(id_, service, language, data)
@@ -62,14 +65,17 @@ class Episode(Title):
         if part is not None:
             if isinstance(part, str) and part.isdigit():
                 part = int(part)
+            # bool is an int subclass; True would render as ".True" in keys and filenames
             elif isinstance(part, bool) or not isinstance(part, int):
                 raise TypeError(f"Expected part to be an int, not {part!r}")
+            # parts are 1-based; a falsy 0 would read as "no part" downstream
             if part <= 0:
                 raise ValueError(f"Episode part cannot be {part}")
 
         if absolute is not None:
             if isinstance(absolute, str) and absolute.isdigit():
                 absolute = int(absolute)
+            # bool is an int subclass; True would render as "001" in filenames
             elif isinstance(absolute, bool) or not isinstance(absolute, int):
                 raise TypeError(f"Expected absolute to be an int, not {absolute!r}")
             if absolute <= 0:
@@ -97,8 +103,9 @@ class Episode(Title):
             raise ValueError(f"Episode year cannot be {year}")
 
         if isinstance(air_date, datetime):
-            air_date = air_date.date()
+            air_date = air_date.date()  # avoid leaking time into the {date} token
         elif isinstance(air_date, str):
+            # keep as date when parseable so naming can format it
             try:
                 air_date = date.fromisoformat(air_date[:10])
             except ValueError:
@@ -159,16 +166,19 @@ class Episode(Title):
         context["part"] = self.part if include_part and self.part is not None else ""
         context["absolute"] = f"{self.absolute:03}" if self.absolute is not None else ""
         if self.air_date:
+            # daily/sports: air date replaces SxxExx
             disp = self.air_date_display()
             context["season"] = disp
             context["episode"] = ""
             context["season_episode"] = disp
-            context["year"] = ""
+            context["year"] = ""  # air date is the sole date in the file; folders keep the year
             if self.template_kind() == "sports":
                 context["date"] = disp
             else:
                 context["date"] = self.air_date.isoformat() if isinstance(self.air_date, date) else str(self.air_date)
         if include_part and self.part is not None:
+            # folded into the identity tokens, not a token of its own: a standalone {part} is
+            # absent from every shipped template, so two parts would render the same filename
             suffix = self.part_suffix()
             context["episode"] = f"{context['episode']}{suffix}"
             context["season_episode"] = f"{context['season_episode']}{suffix}"
@@ -193,6 +203,8 @@ class Episode(Title):
 
     def __str__(self) -> str:
         if self.air_date:
+            # dated content has no SxxExx to hang the part off, but the parts still have to
+            # be told apart, so the same .N suffix follows the date
             return "{title}{year} {date}{part} {name}".format(
                 title=self.title,
                 year=f" {self.year}" if self.year else "",
@@ -200,6 +212,7 @@ class Episode(Title):
                 part=self.part_label(),
                 name=self.name or "",
             ).strip()
+        # the console shows the -w selection syntax (S01E01.2), not the filename form
         return "{title}{year} S{season:02}E{number:02}{part} {name}".format(
             title=self.title,
             year=f" {self.year}" if self.year else "",
@@ -212,15 +225,18 @@ class Episode(Title):
     def get_filename(self, media_info: MediaInfo, folder: bool = False, show_service: bool = True) -> str:
         if folder:
             sports = self.sport and bool(config.folder_templates.get("sports"))
-            template: Optional[str] = config.get_folder_template("sports" if sports else "series")
+            template: str | None = config.get_folder_template("sports" if sports else "series")
             if template:
+                # all parts of an episode land in the same season folder
                 context = self.build_template_context(media_info, show_service, include_part=False)
                 context["season"] = self.folder_season()
                 if sports:
+                    # a sports folder has no season label, so it groups by the year or the air year
                     context["year"] = self.year or getattr(self.air_date, "year", "")
                 else:
+                    # folders keep the year, unless the season label is already the air year
                     context["year"] = "" if str(self.year) == context["season"] else self.year or ""
-                spacer = detect_spacer(template)
+                spacer = detect_spacer(template)  # one style for the whole path
                 segments = [
                     TemplateFormatter(seg, spacer).format(context)
                     for seg in re.split(r"[\\/]", template)
@@ -240,16 +256,12 @@ class Episode(Title):
                 derived_template = re.sub(r"\s{2,}", " ", derived_template)
                 derived_template = re.sub(r"^[\.\s]+|[\.\s]+$", "", derived_template)
 
-                formatter = TemplateFormatter(derived_template)
                 context = self.build_template_context(media_info, show_service, include_part=False)
                 context["season"] = self.folder_season()
+                # folders keep the year, unless the season label is already the air year
                 context["year"] = "" if str(self.year) == context["season"] else self.year or ""
 
-                folder_name = formatter.format(context)
-
-                separators = re.sub(r"\{[^}]*\}", "", derived_template)
-                spacer = "." if "." in separators and " " not in separators else " "
-                return sanitize_filename(folder_name, spacer)
+                return TemplateFormatter(derived_template).format(context)
             else:
                 name = f"{self.title}"
                 if self.year:
@@ -267,7 +279,8 @@ class Episode(Title):
 
 
 class Series(SortedKeyList, ABC):
-    def __init__(self, iterable: Optional[Iterable] = None) -> None:
+    def __init__(self, iterable: Iterable | None = None) -> None:
+        # part slots before year so existing ties still resolve by year
         super().__init__(iterable, key=lambda x: (x.season, x.number, x.part or 0, x.year or 0))
 
     def __str__(self) -> str:

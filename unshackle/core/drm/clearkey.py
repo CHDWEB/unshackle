@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
-import shutil
 from pathlib import Path
-from typing import Optional, Union
 from urllib.parse import urljoin
 
 from Cryptodome.Cipher import AES
@@ -18,15 +17,17 @@ from unshackle.core.utils import run_proxy
 
 log = logging.getLogger(__name__)
 
+# MPEG-TS: 188-byte packets, sync byte 0x47 at every packet boundary (shared with sample_aes).
 SYNC_BYTE = 0x47
 TS_PACKET_SIZE = 188
+# Consecutive packet boundaries that must carry the sync byte to call a segment clear MPEG-TS.
 TS_SYNC_CHECKS = 4
 
 
 class ClearKey:
     """AES-128 ClearKey (HLS) DRM system."""
 
-    def __init__(self, key: Union[bytes, str], iv: Optional[Union[bytes, str]] = None) -> None:
+    def __init__(self, key: bytes | str, iv: bytes | str | None = None) -> None:
         """
         Give the IV where possible. If you do not give an IV, unshackle sets it to
         \x00 of the same bit-size as the content key.
@@ -48,6 +49,7 @@ class ClearKey:
         self.key: bytes = key
         self.iv: bytes = iv
         self._warned_clear: bool = False
+        self._warned_unpad: bool = False
 
     def warn_clear(self, reason: str) -> None:
         """Warn once per track that unshackle passed a segment through undecrypted."""
@@ -56,12 +58,20 @@ class ClearKey:
             self._warned_clear = True
 
     def decrypt(self, path: Path) -> None:
-        """Decrypt a Track with AES-128 ClearKey (HLS) DRM."""
+        """Decrypt a Track with AES-128 ClearKey (HLS) DRM.
+
+        A segment that fails the PKCS7 unpad is kept as decrypted: some streams are block aligned with no padding.
+        """
         if not path or not path.exists():
             raise ValueError("Tried to decrypt a file that does not exist.")
 
         data = path.read_bytes()
+        if not data:
+            return
 
+        # Mislabeled-clear guard: plaintext MPEG-TS the manifest wrongly tags AES-128. Require the
+        # 0x47 sync byte at 4 consecutive packet boundaries plus an exact packet-count length, so
+        # real CBC ciphertext matching all of these is negligible (~1/256^4).
         if (
             len(data) % TS_PACKET_SIZE == 0
             and len(data) >= TS_PACKET_SIZE * TS_SYNC_CHECKS
@@ -70,6 +80,8 @@ class ClearKey:
             self.warn_clear("the segment is clear MPEG-TS")
             return
 
+        # Valid AES-128-CBC ciphertext is always a 16-byte multiple; anything else is not
+        # ciphertext (truncated/clear/SAMPLE-AES). Decrypting would raise, so pass it through.
         if len(data) % AES.block_size != 0:
             self.warn_clear(f"the segment length ({len(data)} bytes) is not a multiple of {AES.block_size}")
             return
@@ -87,16 +99,20 @@ class ClearKey:
         try:
             decrypted = unpad(decrypted, AES.block_size)
         except ValueError:
-            pass
+            if not self._warned_unpad:
+                log.warning("ClearKey: PKCS7 unpad failed for %s, the key may be wrong.", path.name)
+                self._warned_unpad = True
 
         decrypted_path = path.with_suffix(f".decrypted{path.suffix}")
-        decrypted_path.write_bytes(decrypted)
-
-        path.unlink()
-        shutil.move(decrypted_path, path)
+        try:
+            decrypted_path.write_bytes(decrypted)
+            decrypted_path.replace(path)
+        finally:
+            with contextlib.suppress(OSError):
+                decrypted_path.unlink(missing_ok=True)
 
     @classmethod
-    def from_m3u_key(cls, m3u_key: Key, session: Optional[AnySession] = None) -> ClearKey:
+    def from_m3u_key(cls, m3u_key: Key, session: AnySession | None = None) -> ClearKey:
         """
         Load a ClearKey from an M3U(8) Playlist's EXT-X-KEY.
 
@@ -120,11 +136,15 @@ class ClearKey:
             session = run_proxy.fallback_session()
 
         if not session.headers.get("User-Agent"):
+            # commonly needed default for HLS playlists
             session.headers["User-Agent"] = "smartexoplayer/1.1.0 (Linux;Android 8.0.0) ExoPlayerLib/2.13.3"
 
         if m3u_key.uri.startswith("data:"):
             media_types, payload = m3u_key.uri[5:].split(",", 1)
             media_types = media_types.split(";")
+            # Materialise the key bytes here so the 16-byte check covers both encodings: base64
+            # decodes to bytes, a raw payload is latin-1 bytes. A raw str would otherwise reach
+            # __init__ and be reinterpreted through fromhex.
             if "base64" in media_types:
                 key = base64.b64decode(payload)
             else:
@@ -142,9 +162,7 @@ class ClearKey:
             )
             res = session.get(url)
             res.raise_for_status()
-            if not res.content:
-                raise EOFError("Unexpected Empty Response by M3U Key URI.")
-            if len(res.content) < 16:
+            if len(res.content) != 16:
                 raise EOFError(f"Unexpected Length of Key ({len(res.content)} bytes) in M3U Key.")
             key = res.content
 

@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from difflib import SequenceMatcher
-from typing import Any, Optional, Union
+from typing import Any
 
 import requests
 
 from unshackle.core.config import config
-from unshackle.core.providers._base import ExternalIds, MetadataProvider, MetadataResult, clean, strip_year
+from unshackle.core.providers._base import ExternalIds, MetadataProvider, MetadataResult, strip_year, title_ratio
 
 
-def primary_language(data: dict) -> Optional[str]:
+def primary_language(data: dict) -> str | None:
     """Search results spell the field primary_language, the extended record originalLanguage."""
     return data.get("primary_language") or data.get("originalLanguage") or None
 
@@ -18,20 +17,22 @@ def primary_language(data: dict) -> Optional[str]:
 KIND_TO_TYPE: dict[str, str] = {"movie": "movie", "tv": "series"}
 KIND_TO_PATH: dict[str, str] = {"movie": "movies", "tv": "series"}
 
+# a series' Streaming Order is published as "alternate"
 SEASON_TYPES: tuple[str, ...] = ("official", "dvd", "absolute", "alternate", "regional")
 AIRED_ORDER = "official"
 
-_token: Optional[str] = None
+# cached per-process; providers are re-instantiated per lookup
+_token: str | None = None
 
 
-def parse_int(value: Optional[str]) -> Optional[int]:
+def parse_int(value: str | None) -> int | None:
     try:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
 
 
-def ids_from_remote(remote_ids: Optional[list], tvdb_id: Optional[int]) -> ExternalIds:
+def ids_from_remote(remote_ids: list | None, tvdb_id: int | None) -> ExternalIds:
     """Assemble ExternalIds from a TVDB remote_ids/remoteIds list."""
     ext = ExternalIds(tvdb_id=tvdb_id)
     for entry in remote_ids or []:
@@ -44,21 +45,23 @@ def ids_from_remote(remote_ids: Optional[list], tvdb_id: Optional[int]) -> Exter
     return ext
 
 
-def pick_match(
-    results: list[dict], search_title: str, year: Optional[int]
-) -> tuple[Optional[dict], Optional[str], float]:
+def result_names(data: dict) -> tuple[str, ...]:
+    """The name, aliases and translated names of a TVDB search result, each once."""
+    names = [data.get("name"), *(data.get("aliases") or []), *(data.get("translations") or {}).values()]
+    return tuple(dict.fromkeys(n for n in names if isinstance(n, str) and n))
+
+
+def pick_match(results: list[dict], search_title: str, year: int | None) -> tuple[dict | None, str | None, float]:
     """The result whose title matches best, ignoring any whose year is more than a year out."""
-    best: Optional[dict] = None
-    best_title: Optional[str] = None
+    best: dict | None = None
+    best_title: str | None = None
     best_ratio = 0.0
     for result in results:
         result_year = parse_int(result.get("year"))
         if year and result_year and abs(result_year - year) > 1:
             continue
-        for candidate in [result.get("name"), *(result.get("aliases") or [])]:
-            if not candidate:
-                continue
-            ratio = SequenceMatcher(None, clean(search_title), clean(candidate)).ratio()
+        for candidate in result_names(result):
+            ratio = title_ratio(search_title, candidate)
             if ratio > best_ratio:
                 best, best_title, best_ratio = result, candidate, ratio
     return best, best_title, best_ratio
@@ -79,7 +82,7 @@ class TVDBProvider(MetadataProvider):
     def is_available(self) -> bool:
         return bool(config.tvdb_api_key)
 
-    def login(self) -> Optional[str]:
+    def login(self) -> str | None:
         global _token
         payload: dict[str, str] = {"apikey": config.tvdb_api_key}
         if config.tvdb_pin:
@@ -93,7 +96,7 @@ class TVDBProvider(MetadataProvider):
             _token = None
         return _token
 
-    def api_get(self, path: str, params: Optional[dict] = None) -> Any:
+    def api_get(self, path: str, params: dict | None = None) -> Any:
         """The `data` payload of a TVDB response: a dict for entities, a list for searches."""
         global _token
         token = _token or self.login()
@@ -120,7 +123,7 @@ class TVDBProvider(MetadataProvider):
                 return None
         return None
 
-    def search(self, title: str, year: Optional[int], kind: str) -> Optional[MetadataResult]:
+    def search(self, title: str, year: int | None, kind: str) -> MetadataResult | None:
         search_title = strip_year(title)
         self.log.debug("Searching TVDB for %r (%s, %s)", search_title, kind, year)
 
@@ -139,6 +142,7 @@ class TVDBProvider(MetadataProvider):
             self.log.debug("No TVDB results for %r", search_title)
             return None
 
+        # year first, so an identically named remake cannot win on title alone
         best, best_title, best_ratio = pick_match(results, search_title, year)
         if best is None:
             best, best_title, best_ratio = pick_match(results, search_title, None)
@@ -160,13 +164,14 @@ class TVDBProvider(MetadataProvider):
             original_language=primary_language(best),
             source="tvdb",
             raw=best,
+            names=result_names(best),
         )
 
-    def fetch_extended(self, tvdb_id: int, kind: str) -> Optional[dict]:
+    def fetch_extended(self, tvdb_id: int, kind: str) -> dict | None:
         path = KIND_TO_PATH.get(kind, "series")
         return self.api_get(f"/{path}/{tvdb_id}/extended", {"short": "true"})
 
-    def get_by_id(self, provider_id: Union[int, str], kind: str) -> Optional[MetadataResult]:
+    def get_by_id(self, provider_id: int | str, kind: str) -> MetadataResult | None:
         tvdb_id = int(provider_id)
         detail = self.fetch_extended(tvdb_id, kind)
         if not detail:
@@ -186,7 +191,7 @@ class TVDBProvider(MetadataProvider):
             raw=detail,
         )
 
-    def get_external_ids(self, provider_id: Union[int, str], kind: str) -> ExternalIds:
+    def get_external_ids(self, provider_id: int | str, kind: str) -> ExternalIds:
         tvdb_id = int(provider_id)
         detail = self.fetch_extended(tvdb_id, kind)
         if not detail:
@@ -206,6 +211,7 @@ class TVDBProvider(MetadataProvider):
         for page in range(20):
             data = self.api_get(f"/series/{tvdb_id}/episodes/{order}", {"page": page})
             if data is None and page:
+                # a partial listing would renumber episodes wrongly
                 self.log.warning("TVDB %s order listing for series %s failed at page %d", order, tvdb_id, page)
                 return []
             batch = (data or {}).get("episodes") or []
@@ -213,7 +219,7 @@ class TVDBProvider(MetadataProvider):
             if len(batch) < 500:
                 break
 
-        if episodes:
+        if episodes:  # an empty listing may be a transient failure
             self._episodes[(tvdb_id, order)] = episodes
         return episodes
 
@@ -234,12 +240,12 @@ class TVDBProvider(MetadataProvider):
             if score > best_score:
                 best, best_score = order, score
             if order == AIRED_ORDER and score == len(keys):
-                break
+                break  # aired order already accounts for every episode
         return best
 
     def get_order_map(
         self, tvdb_id: int, order: str, source_order: str = AIRED_ORDER
-    ) -> dict[tuple[int, int], tuple[int, int, Optional[str]]]:
+    ) -> dict[tuple[int, int], tuple[int, int, str | None]]:
         """Map (season, episode) in `source_order` to (season, episode, name) in `order`.
 
         Every order lists the same episodes under the same TVDB episode ID, which is what
@@ -255,7 +261,7 @@ class TVDBProvider(MetadataProvider):
             return {}
 
         by_id = {ep.get("id"): ep for ep in target}
-        mapping: dict[tuple[int, int], tuple[int, int, Optional[str]]] = {}
+        mapping: dict[tuple[int, int], tuple[int, int, str | None]] = {}
         for ep in source:
             match = by_id.get(ep.get("id"))
             if not match:
@@ -269,13 +275,14 @@ class TVDBProvider(MetadataProvider):
         self.log.debug("TVDB %s -> %s order: mapped %d/%d episodes", source_order, order, len(mapping), len(source))
         return mapping
 
-    def find_by_imdb_id(self, imdb_id: str, kind: str) -> Optional[ExternalIds]:
+    def find_by_imdb_id(self, imdb_id: str, kind: str) -> ExternalIds | None:
         """Get a TVDB ID from an IMDb ID through /search/remoteid."""
         results = self.api_get(f"/search/remoteid/{imdb_id}")
         if not results:
             self.log.debug("No TVDB results for IMDB ID %s", imdb_id)
             return None
 
+        # each hit wraps a single entity, e.g. {"series": {...}} or {"movie": {...}}
         preferred = KIND_TO_TYPE.get(kind, "series")
         entity = None
         for hit in results:

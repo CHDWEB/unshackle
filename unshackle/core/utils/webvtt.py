@@ -1,7 +1,8 @@
 import re
-from typing import Optional
+from itertools import pairwise
 
 TIMESTAMP = r"(?:\d+:)?\d{2}:\d{2}\.\d{3}"
+# Timing line: optional hours, verbatim settings tail.
 TIMING = re.compile(rf"^({TIMESTAMP})[ \t]+-->[ \t]+({TIMESTAMP})(.*)$")
 CUE_TIMES = re.compile(rf"(?m)^([ \t]*)({TIMESTAMP})([ \t]+-->[ \t]+)({TIMESTAMP})")
 TIMESTAMP_MAP_LOCAL = re.compile(rf"X-TIMESTAMP-MAP=[^\n]*LOCAL:({TIMESTAMP})", re.IGNORECASE)
@@ -16,7 +17,7 @@ def timestamp_ms(ts: str) -> int:
     return ((hours * 60 + minutes) * 60 + seconds) * 1000 + int(ms)
 
 
-def merge_segmented_webvtt(vtt_raw: str, segment_durations: Optional[list[int]] = None, timescale: int = 1) -> str:
+def merge_segmented_webvtt(vtt_raw: str, segment_durations: list[int] | None = None, timescale: int = 1) -> str:
     """
     Merge concatenated Segmented WebVTT documents into a single document.
 
@@ -35,9 +36,10 @@ def merge_segmented_webvtt(vtt_raw: str, segment_durations: Optional[list[int]] 
     them). It drops cue identifiers and NOTE blocks. It skips a cue with a malformed
     timing line (downstream sanitizers catch worse).
     """
+    # each kept cue: [start, end, settings, payload, normalized payload for dedupe]
     cues: list[list[str]] = []
-    headers: list[str] = []
-    prev: Optional[list[str]] = None
+    headers: list[str] = []  # unique STYLE/REGION blocks, first-seen order
+    prev: list[str] | None = None
     prev_end_ms = 0
 
     for block in re.split(r"\n[ \t]*\n", vtt_raw.replace("\r\n", "\n").replace("\r", "\n")):
@@ -47,11 +49,11 @@ def merge_segmented_webvtt(vtt_raw: str, segment_durations: Optional[list[int]] 
             if not (line.startswith("WEBVTT") or line.lstrip().startswith("X-TIMESTAMP-MAP"))
         ]
         timing_i = next((i for i, line in enumerate(lines) if "-->" in line), None)
-        if timing_i is None:
+        if timing_i is None:  # NOTE or other metadata block
             first = next((line.strip() for line in lines if line.strip()), "")
             if first.startswith(("STYLE", "REGION")):
                 header = "\n".join(lines).strip("\n")
-                if header not in headers:
+                if header not in headers:  # segments repeat the same block
                     headers.append(header)
             continue
         timing = TIMING.match(lines[timing_i].strip())
@@ -65,7 +67,7 @@ def merge_segmented_webvtt(vtt_raw: str, segment_durations: Optional[list[int]] 
         normalized = "\n".join(line.strip() for line in payload)
         if prev is not None and timestamp_ms(start) - prev_end_ms <= 1 and normalized == prev[4]:
             end_ms = timestamp_ms(end)
-            if end_ms > prev_end_ms:
+            if end_ms > prev_end_ms:  # splice: extend only, never shorten the kept cue
                 prev[1] = end
                 prev_end_ms = end_ms
             continue
@@ -112,15 +114,16 @@ def webvtt_block_offsets(texts: list[str], bounds_ms: list[int]) -> list[int]:
     This assumes each block's MPEGTS is the first video PTS of the same block.
     """
     offsets, offset = [], 0
-    for text, start, end in zip(texts, bounds_ms, bounds_ms[1:]):
+    for text, (start, end) in zip(texts, pairwise(bounds_ms), strict=False):
         cues = [(timestamp_ms(m[2]), timestamp_ms(m[4])) for m in CUE_TIMES.finditer(text)]
         local = TIMESTAMP_MAP_LOCAL.search(text)
         restart = start - (timestamp_ms(local[1]) if local else 0)
 
-        def inside(shift: int) -> int:
-            return sum(cue_start + shift < end and cue_end + shift > start for cue_start, cue_end in cues)
-
-        if inside(restart) > inside(offset):
+        at_restart, at_offset = (
+            sum(cue_start + shift < end and cue_end + shift > start for cue_start, cue_end in cues)
+            for shift in (restart, offset)
+        )
+        if at_restart > at_offset:
             offset = restart
         offsets.append(offset)
     return offsets

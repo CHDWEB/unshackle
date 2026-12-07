@@ -2,7 +2,6 @@ import random
 import re
 import subprocess
 from functools import cached_property
-from typing import Optional
 
 from unshackle.core import binaries
 from unshackle.core.proxies.proxy import Proxy, cached_catalogue
@@ -14,7 +13,7 @@ class Hola(Proxy):
         Proxy provider that uses Hola's direct connections through the hola-proxy binary.
         """
         if not binaries.HolaProxy:
-            raise EnvironmentError("hola-proxy executable not found but is required for the Hola proxy provider.")
+            raise OSError("hola-proxy executable not found but is required for the Hola proxy provider.")
         self.binary = binaries.HolaProxy
 
     @cached_property
@@ -27,7 +26,7 @@ class Hola(Proxy):
 
         return f"{countries} Countr{['ies', 'y'][countries == 1]}"
 
-    def get_proxy(self, query: str) -> Optional[str]:
+    def get_proxy(self, query: str) -> str | None:
         """
         Get an HTTP proxy URI for a Datacenter ('direct') or Residential ('lum') Hola server.
 
@@ -43,6 +42,7 @@ class Hola(Proxy):
         ban = "Transaction error: temporary ban detected."
         banned = ConnectionError("Hola temporarily banned your IP")
         try:
+            # hola-proxy logs to stderr from another thread, so a merged stream splits the Login/Password lines.
             result = subprocess.run(
                 [self.binary, "-country", query, "-list-proxies"],
                 capture_output=True,
@@ -52,6 +52,7 @@ class Hola(Proxy):
                 timeout=30,
             )
         except subprocess.TimeoutExpired as e:
+            # While banned, hola-proxy retries forever and never exits, so the ban only shows in its log so far.
             log = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
             if ban in log:
                 raise banned from None

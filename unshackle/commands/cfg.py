@@ -55,6 +55,8 @@ def cfg(ctx: click.Context, key: str, value: str, unset: bool, list_: bool) -> N
 
     if not data:
         log.warning("No config file was found or it has no data, yet")
+        # yaml.load() returns `None` if the input data is blank instead of a usable object
+        # force a usable object by making one and removing the only item within it
         data = yaml.load("""__TEMP__: null""")
         del data["__TEMP__"]
 
@@ -93,6 +95,6 @@ def cfg(ctx: click.Context, key: str, value: str, unset: bool, list_: bool) -> N
                 del parent_data[trailing_key]
                 log.info(f"Unset {key}")
         except KeyError:
-            raise click.ClickException(f"Key '{key}' does not exist in the config.")
+            raise click.ClickException(f"Key '{key}' does not exist in the config.") from None
         config_path.parent.mkdir(parents=True, exist_ok=True)
         yaml.dump(data, config_path)

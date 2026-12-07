@@ -7,12 +7,13 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Optional
+from typing import Any
 
 import requests
 
 from unshackle.core import binaries
 from unshackle.core.proxies.proxy import Proxy
+from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import get_country_code, get_country_name, get_debug_logger, log_event
 from unshackle.core.utils import run_proxy
 from unshackle.core.utils.ip_info import get_ip_info
@@ -24,10 +25,12 @@ cleanup_registered = False
 
 def cleanup_all_gluetun_containers() -> None:
     """Cleanup all Gluetun containers on exit."""
+    # Get instances without holding the lock during cleanup
     with cleanup_lock:
         instances = list(gluetun_instances)
         gluetun_instances.clear()
 
+    # Cleanup each instance (no lock held, so no deadlock possible)
     for instance in instances:
         try:
             instance.cleanup()
@@ -40,6 +43,8 @@ def register_cleanup() -> None:
     global cleanup_registered
     with cleanup_lock:
         if not cleanup_registered:
+            # Only use atexit for cleanup - don't override signal handlers
+            # This allows Ctrl+C to work normally while still cleaning up on exit
             atexit.register(cleanup_all_gluetun_containers)
             cleanup_registered = True
 
@@ -100,6 +105,8 @@ class Gluetun(Proxy):
         "purevpn": "purevpn",
     }
 
+    # Windscribe uses specific region names instead of country codes
+    # See: https://github.com/qdm12/gluetun-wiki/blob/main/setup/providers/windscribe.md
     WINDSCRIBE_REGION_MAP = {
         "us": "US East",
         "us-east": "US East",
@@ -155,12 +162,12 @@ class Gluetun(Proxy):
 
     def __init__(
         self,
-        providers: Optional[dict] = None,
+        providers: dict | None = None,
         base_port: int = 8888,
         auto_cleanup: bool = True,
         container_prefix: str = "unshackle-gluetun",
-        auth_user: Optional[str] = None,
-        auth_password: Optional[str] = None,
+        auth_user: str | None = None,
+        auth_password: str | None = None,
         verify_ip: bool = True,
         **kwargs: Any,
     ) -> None:
@@ -185,7 +192,7 @@ class Gluetun(Proxy):
             verify_ip: Automatically make sure that the IP and region are correct after connection (default: True)
         """
         if not binaries.Docker:
-            raise RuntimeError("Docker not found, the Gluetun proxy needs it")
+            raise coded(RuntimeError("Docker not found, the Gluetun proxy needs it"), APIErrorCode.INVALID_PROXY)
 
         self.providers = providers or {}
         self.base_port = base_port
@@ -195,6 +202,7 @@ class Gluetun(Proxy):
         self.auth_password = auth_password
         self.verify_ip = verify_ip
 
+        # Track active containers: {query_key: {"container_name": ..., "port": ..., ...}}
         self.active_containers: dict[str, dict[str, Any]] = {}
 
         self._port_lock = threading.Lock()
@@ -223,7 +231,7 @@ class Gluetun(Proxy):
         provider_count = len(self.providers)
         return f"Gluetun ({provider_count} provider{['s', ''][provider_count == 1]})"
 
-    def get_proxy(self, query: str) -> Optional[str]:
+    def get_proxy(self, query: str) -> str | None:
         """
         Get an HTTP proxy URI for a Gluetun VPN connection.
 
@@ -249,6 +257,7 @@ class Gluetun(Proxy):
         query_key = f"{provider_name}:{region}"
         container_name = f"{self.container_prefix}-{provider_name}-{region}"
 
+        # Handle multiple concurrent Unshackle sessions: check if container exists in memory or in Docker
         if query_key in self.active_containers:
             container = self.active_containers[query_key]
             if self.is_container_running(container["container_name"]):
@@ -266,8 +275,10 @@ class Gluetun(Proxy):
                     self.verify_container(query_key)
                 return self.build_proxy_uri(container["port"])
         else:
+            # Not in memory, but might exist in Docker (from another session)
             existing_info = self.get_existing_container_info(container_name)
             if existing_info:
+                # Container exists in Docker, reuse it
                 self.active_containers[query_key] = existing_info
                 log_event(
                     "gluetun_container_reuse_docker",
@@ -293,6 +304,7 @@ class Gluetun(Proxy):
         city = server_cities.get(region)
         hostname = server_hostnames.get(region)
 
+        # Region may specify a server: country code + number (e.g., us1239, uk5678)
         specific_server_match = re.match(r"^([a-z]{2})(\d+)$", region, re.IGNORECASE)
 
         if specific_server_match and not country and not city and not hostname:
@@ -354,7 +366,7 @@ class Gluetun(Proxy):
             self.remove_container(container_name)
             if query_key in self.active_containers:
                 del self.active_containers[query_key]
-            raise RuntimeError(f"Failed to create Gluetun container: {e}")
+            raise coded(RuntimeError(f"Failed to create Gluetun container: {e}"), APIErrorCode.INVALID_PROXY) from e
 
     def cleanup(self) -> None:
         """Stop and remove all managed Gluetun containers."""
@@ -396,7 +408,7 @@ class Gluetun(Proxy):
                 success=True,
             )
 
-    def get_connection_info(self, query: str) -> Optional[dict]:
+    def get_connection_info(self, query: str) -> dict | None:
         """
         Get connection info for a proxy query.
 
@@ -436,11 +448,17 @@ class Gluetun(Proxy):
             raise ValueError(f"Provider '{provider_name}': vpn_type '{vpn_type}' is not wireguard or openvpn")
 
         if vpn_type == "wireguard":
+            # private_key is always required for WireGuard
             if "private_key" not in credentials:
                 raise ValueError(f"Provider '{provider_name}': WireGuard requires 'private_key' in credentials")
 
+            # Provider-specific WireGuard requirements based on Gluetun wiki:
+            # - NordVPN, ProtonVPN: only private_key required
+            # - Windscribe: private_key, addresses, AND preshared_key required (preshared_key MUST be set)
+            # - Surfshark, Mullvad, IVPN: private_key AND addresses required
             provider_lower = provider_name.lower()
 
+            # Windscribe requires preshared_key (can be empty string, but must be set)
             if provider_lower == "windscribe":
                 for key in ("preshared_key", "addresses"):
                     if key not in credentials:
@@ -448,6 +466,7 @@ class Gluetun(Proxy):
                             f"Provider '{provider_name}': Windscribe WireGuard needs '{key}' in credentials"
                         )
 
+            # Providers that require addresses (but not preshared_key)
             elif provider_lower in ["surfshark", "mullvad", "ivpn"]:
                 if "addresses" not in credentials:
                     raise ValueError(f"Provider '{provider_name}': WireGuard requires 'addresses' in credentials")
@@ -514,8 +533,10 @@ class Gluetun(Proxy):
             "nordvpn": f"{country_lower}{server_num}.nordvpn.com",
             "expressvpn": f"{country_lower}-{server_num}.expressvpn.com",
             "cyberghost": f"{country_lower}-s{server_num}.cg-dialup.net",
+            # Generic fallback for other providers
         }
 
+        # Get provider-specific format or use generic
         if provider_name in hostname_formats:
             return hostname_formats[provider_name]
         else:
@@ -560,7 +581,7 @@ class Gluetun(Proxy):
                 ["docker", "pull", image],
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=300,  # 5 minutes for pull
                 encoding="utf-8",
                 errors="replace",
             )
@@ -569,7 +590,7 @@ class Gluetun(Proxy):
             log.error(f"Docker pull failed: {result.stderr}")
             return False
         except subprocess.TimeoutExpired:
-            raise RuntimeError(f"Timed out pulling Docker image '{image}'")
+            raise RuntimeError(f"Timed out pulling Docker image '{image}'") from None
 
     def create_container(
         self,
@@ -577,9 +598,9 @@ class Gluetun(Proxy):
         port: int,
         provider_name: str,
         provider_config: dict,
-        country: Optional[str] = None,
-        city: Optional[str] = None,
-        hostname: Optional[str] = None,
+        country: str | None = None,
+        city: str | None = None,
+        hostname: str | None = None,
     ) -> None:
         """
         Make and start a Gluetun Docker container.
@@ -588,7 +609,7 @@ class Gluetun(Proxy):
         to Docker with --env-file, never as "-e KEY=VALUE" arguments, so the credentials stay out of
         process listings. unshackle overwrites and deletes the file once "docker run" returns.
         """
-        start_time = time.time()
+        start_time = time.monotonic()
 
         log_event(
             "gluetun_container_create_start",
@@ -640,14 +661,22 @@ class Gluetun(Proxy):
             env_vars["OPENVPN_USER"] = credentials.get("username", "")
             env_vars["OPENVPN_PASSWORD"] = credentials.get("password", "")
 
+        # Priority: hostname > country + city > country only
+        # Note: Different providers support different server selection variables
+        # - Most providers: SERVER_COUNTRIES, SERVER_CITIES
+        # - Windscribe, VyprVPN, VPN Secure: SERVER_REGIONS, SERVER_CITIES (no SERVER_COUNTRIES)
         if hostname:
+            # Specific server hostname requested (e.g., us1239.nordvpn.com)
             env_vars["SERVER_HOSTNAMES"] = hostname
         else:
+            # Providers that use SERVER_REGIONS instead of SERVER_COUNTRIES
             region_only_providers = {"windscribe", "vyprvpn", "vpn secure"}
             uses_regions = gluetun_provider in region_only_providers
 
+            # Use country/city selection
             if country:
                 if uses_regions:
+                    # Convert country code to provider-specific region name
                     if gluetun_provider == "windscribe":
                         region_name = self.WINDSCRIBE_REGION_MAP.get(country.lower(), country)
                         env_vars["SERVER_REGIONS"] = region_name
@@ -708,6 +737,7 @@ class Gluetun(Proxy):
                             raise ValueError(f"Invalid env var value (contains newline) for {key!r}")
                         f.write(f"{key}={v}\n")
             except Exception:
+                # If we fail before fdopen closes the descriptor, make sure it's not leaked.
                 try:
                     os.close(fd)
                 except Exception:
@@ -734,9 +764,9 @@ class Gluetun(Proxy):
                     message=f"Docker run timed out for {container_name}",
                     context={"container_name": container_name},
                     success=False,
-                    duration_ms=(time.time() - start_time) * 1000,
+                    duration_ms=(time.monotonic() - start_time) * 1000,
                 )
-                raise RuntimeError("Docker run command timed out")
+                raise RuntimeError("Docker run command timed out") from None
 
             if result.returncode != 0:
                 error_msg = result.stderr or "unknown error"
@@ -750,7 +780,7 @@ class Gluetun(Proxy):
                         "stderr": error_msg,
                     },
                     success=False,
-                    duration_ms=(time.time() - start_time) * 1000,
+                    duration_ms=(time.monotonic() - start_time) * 1000,
                 )
                 raise RuntimeError(f"Docker run failed: {error_msg}")
 
@@ -769,7 +799,7 @@ class Gluetun(Proxy):
                     "container_id": result.stdout.strip()[:12] if result.stdout else None,
                 },
                 success=True,
-                duration_ms=(time.time() - start_time) * 1000,
+                duration_ms=(time.monotonic() - start_time) * 1000,
             )
         finally:
             if env_file_path:
@@ -820,7 +850,7 @@ class Gluetun(Proxy):
         except (subprocess.TimeoutExpired, FileNotFoundError):
             return False
 
-    def get_existing_container_info(self, container_name: str) -> Optional[dict]:
+    def get_existing_container_info(self, container_name: str) -> dict | None:
         """
         Find whether a container exists in Docker, and get its info.
 
@@ -837,6 +867,8 @@ class Gluetun(Proxy):
             if not self.is_container_running(container_name):
                 return None
 
+            # Get container port mapping
+            # Format: "127.0.0.1:8888->8888/tcp"
             result = subprocess.run(
                 ["docker", "inspect", container_name, "--format", "{{.NetworkSettings.Ports}}"],
                 capture_output=True,
@@ -849,12 +881,14 @@ class Gluetun(Proxy):
             if result.returncode != 0:
                 return None
 
+            # Parse port from output like "map[8888/tcp:[{127.0.0.1 8888}]]"
             port_match = re.search(r"127\.0\.0\.1\s+(\d+)", result.stdout)
             if not port_match:
                 return None
 
             port = int(port_match.group(1))
 
+            # Format: unshackle-gluetun-provider-region
             name_pattern = f"{self.container_prefix}-(.+)-([^-]+)$"
             name_match = re.match(name_pattern, container_name)
             if not name_match:
@@ -907,7 +941,7 @@ class Gluetun(Proxy):
         Returns:
             True if container is ready, False if it failed or timed out
         """
-        start_time = time.time()
+        start_time = time.monotonic()
         last_error = None
 
         log_event(
@@ -917,7 +951,7 @@ class Gluetun(Proxy):
             context={"container_name": container_name, "timeout": timeout},
         )
 
-        while time.time() - start_time < timeout:
+        while time.monotonic() - start_time < timeout:
             try:
                 if not self.is_container_running(container_name):
                     exit_info = self.get_container_exit_info(container_name)
@@ -940,12 +974,15 @@ class Gluetun(Proxy):
                     stderr = result.stderr or ""
                     all_logs = (stdout + stderr).lower()
 
+                    # Gluetun needs both proxy listening AND VPN connected
+                    # The proxy starts before VPN is ready, so we need to wait for VPN
                     proxy_ready = "[http proxy] listening" in all_logs
                     vpn_ready = "initialization sequence completed" in all_logs or "public ip address is" in all_logs
 
                     if proxy_ready and vpn_ready:
+                        # Give a brief moment for the proxy to fully initialize
                         time.sleep(1)
-                        duration_ms = (time.time() - start_time) * 1000
+                        duration_ms = (time.monotonic() - start_time) * 1000
                         log_event(
                             "gluetun_container_ready",
                             level="INFO",
@@ -986,7 +1023,7 @@ class Gluetun(Proxy):
         if last_error:
             self._last_wait_error = last_error
 
-        duration_ms = (time.time() - start_time) * 1000
+        duration_ms = (time.monotonic() - start_time) * 1000
         log_event(
             "gluetun_container_wait_timeout",
             level="ERROR",
@@ -1001,7 +1038,7 @@ class Gluetun(Proxy):
         )
         return False
 
-    def get_container_exit_info(self, container_name: str) -> Optional[dict]:
+    def get_container_exit_info(self, container_name: str) -> dict | None:
         """Get exit information for a stopped container."""
         try:
             result = subprocess.run(
@@ -1053,7 +1090,7 @@ class Gluetun(Proxy):
             RuntimeError: If the IP resolves to a country other than the expected one, which aborts
                 at once with no further retries, or if verification still fails after every retry
         """
-        start_time = time.time()
+        start_time = time.monotonic()
 
         if query_key not in self.active_containers:
             return
@@ -1088,12 +1125,16 @@ class Gluetun(Proxy):
                     if ip_info:
                         actual_country = ip_info.get("country", "").upper()
 
+                        # Check if country matches (if we have an expected country)
+                        # ipinfo.io returns country codes (CA), but we may have full names (Canada)
+                        # Normalize both to country codes for comparison using shared utility
                         if expected_country:
+                            # Convert expected country name to code if it's a full name
                             expected_code = get_country_code(expected_country) or expected_country
                             expected_code = expected_code.upper()
 
                             if actual_country != expected_code:
-                                duration_ms = (time.time() - start_time) * 1000
+                                duration_ms = (time.monotonic() - start_time) * 1000
                                 log_event(
                                     "gluetun_verify_mismatch",
                                     level="ERROR",
@@ -1121,7 +1162,7 @@ class Gluetun(Proxy):
                             self.active_containers[query_key]["ip_city"] = ip_info.get("city")
                             self.active_containers[query_key]["ip_org"] = ip_info.get("org")
 
-                        duration_ms = (time.time() - start_time) * 1000
+                        duration_ms = (time.monotonic() - start_time) * 1000
                         log_event(
                             "gluetun_verify_success",
                             level="INFO",
@@ -1165,7 +1206,7 @@ class Gluetun(Proxy):
             except Exception:
                 pass
 
-        duration_ms = (time.time() - start_time) * 1000
+        duration_ms = (time.monotonic() - start_time) * 1000
         log_event(
             "gluetun_verify_failed",
             level="ERROR",
@@ -1197,6 +1238,7 @@ class Gluetun(Proxy):
             True if unshackle removed a container, False otherwise
         """
         try:
+            # Check if container exists (running or stopped)
             result = subprocess.run(
                 ["docker", "ps", "-a", "--filter", f"name=^{container_name}$", "--format", "{{.Names}}:{{.Status}}"],
                 capture_output=True,
@@ -1209,6 +1251,7 @@ class Gluetun(Proxy):
             if result.returncode != 0 or not result.stdout.strip():
                 return False
 
+            # Parse status - format is "name:Up 2 hours" or "name:Exited (0) 2 hours ago"
             output = result.stdout.strip()
             if container_name not in output:
                 return False

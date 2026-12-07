@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from enum import Enum
-from typing import Any, Callable
+from typing import Any
 
 
 class Events:
@@ -12,6 +13,7 @@ class Events:
         TRACK_DOWNLOADED = 2
         TRACK_DECRYPTED = 3
         TRACK_REPACKED = 4
+        # Track is about to be Multiplexed into a Container
         TRACK_MULTIPLEX = 5
 
     def __init__(self) -> None:

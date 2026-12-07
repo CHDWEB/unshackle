@@ -35,6 +35,7 @@ def refresh_services() -> None:
     if not specs:
         log.info("No service repos configured in directories.services.")
         return
+    # manual refresh force-overwrites local changes (hard reset to upstream), then reports the diff
     for spec in specs:
         dest, changes = refresh_repo(spec)
         if not dest:
@@ -89,7 +90,7 @@ def crop(path: Path, aspect: str, letter: bool, offset: int, preview: bool) -> N
         try:
             video_track = next(iter(MediaInfo.parse(video_path).video_tracks or []))
         except StopIteration:
-            raise click.ClickException("There's no video tracks in the provided file.")
+            raise click.ClickException("There's no video tracks in the provided file.") from None
 
         crop_filter = {"HEVC": "hevc_metadata", "AVC": "h264_metadata"}.get(video_track.commercial_name)
         if not crop_filter:
@@ -108,7 +109,7 @@ def crop(path: Path, aspect: str, letter: bool, offset: int, preview: bool) -> N
             raise click.ClickException("Cannot crop less than 0, are you cropping in the right direction?")
 
         if preview:
-            out_path = ["-f", "mpegts", "-"]
+            out_path = ["-f", "mpegts", "-"]  # pipe
         else:
             out_path = [
                 str(
@@ -122,6 +123,7 @@ def crop(path: Path, aspect: str, letter: bool, offset: int, preview: bool) -> N
                                     "crop",
                                     str(offset or ""),
                                     {
+                                        # ffmpeg's MKV muxer does not yet support HDR
                                         "HEVC": "h265",
                                         "AVC": "h264",
                                     }.get(video_track.commercial_name, ".mp4"),
@@ -191,14 +193,14 @@ def range_(path: Path, full: bool, preview: bool) -> None:
         try:
             video_track = next(iter(MediaInfo.parse(video_path).video_tracks or []))
         except StopIteration:
-            raise click.ClickException("There's no video tracks in the provided file.")
+            raise click.ClickException("There's no video tracks in the provided file.") from None
 
         metadata_key = {"HEVC": "hevc_metadata", "AVC": "h264_metadata"}.get(video_track.commercial_name)
         if not metadata_key:
             raise click.ClickException(f"{video_track.commercial_name} Codec not supported.")
 
         if preview:
-            out_path = ["-f", "mpegts", "-"]
+            out_path = ["-f", "mpegts", "-"]  # pipe
         else:
             out_path = [
                 str(
@@ -212,6 +214,7 @@ def range_(path: Path, full: bool, preview: bool) -> None:
                                     "range",
                                     ["limited", "full"][full],
                                     {
+                                        # ffmpeg's MKV muxer does not yet support HDR
                                         "HEVC": "h265",
                                         "AVC": "h264",
                                     }.get(video_track.commercial_name, ".mp4"),

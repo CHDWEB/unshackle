@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import logging
 import re
-import subprocess
-import time
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any
 
 import click
 import pycaption
@@ -23,32 +22,35 @@ from subtitle_filter import Subtitles
 
 from unshackle.core import binaries
 from unshackle.core.config import config
+from unshackle.core.drm.cbcs import SampleDecrypter
 from unshackle.core.session import AnySession
 from unshackle.core.tracks.track import Track
 from unshackle.core.utilities import PYMP4_LOCK, try_ensure_utf8, with_script
-from unshackle.core.utils.subprocess import log_tool_run
+from unshackle.core.utils.subprocess import run_tool
 from unshackle.core.utils.webvtt import merge_segmented_webvtt, rebase_webvtt
 
 if TYPE_CHECKING:
     import pysubs2
 
+# silence srt library INFO logging
 logging.getLogger("srt").setLevel(logging.ERROR)
 
 
 class Subtitle(Track):
     class Codec(str, Enum):
-        SubRip = "SRT"
-        SubStationAlpha = "SSA"
-        SubStationAlphav4 = "ASS"
-        TimedTextMarkupLang = "TTML"
-        WebVTT = "VTT"
-        SAMI = "SMI"
-        MicroDVD = "SUB"
-        MPL2 = "MPL2"
-        TMP = "TMP"
-        SCC = "SCC"
-        fTTML = "STPP"
-        fVTT = "WVTT"
+        SubRip = "SRT"  # https://wikipedia.org/wiki/SubRip
+        SubStationAlpha = "SSA"  # https://wikipedia.org/wiki/SubStation_Alpha
+        SubStationAlphav4 = "ASS"  # https://wikipedia.org/wiki/SubStation_Alpha#Advanced_SubStation_Alpha=
+        TimedTextMarkupLang = "TTML"  # https://wikipedia.org/wiki/Timed_Text_Markup_Language
+        WebVTT = "VTT"  # https://wikipedia.org/wiki/WebVTT
+        SAMI = "SMI"  # https://wikipedia.org/wiki/SAMI
+        MicroDVD = "SUB"  # https://wikipedia.org/wiki/MicroDVD
+        MPL2 = "MPL2"  # MPL2 subtitle format
+        TMP = "TMP"  # TMP subtitle format
+        SCC = "SCC"  # https://wikipedia.org/wiki/EIA-608 (Scenarist SCC)
+        # MPEG-DASH box-encapsulated subtitle formats
+        fTTML = "STPP"  # https://www.w3.org/TR/2018/REC-ttml-imsc1.0.1-20180424
+        fVTT = "WVTT"  # https://www.w3.org/TR/webvtt1
 
         @property
         def extension(self) -> str:
@@ -93,6 +95,7 @@ class Subtitle(Track):
                     pass
             raise ValueError(f"No MIME types matched any supported Subtitle Codecs in '{codecs}'")
 
+    # WebVTT sanitization patterns (compiled once for performance)
     CUE_ID_PATTERN = re.compile(r"^[A-Za-z]+\d+$")
     TIMING_START_PATTERN = re.compile(r"^\d+:\d+[:\.]")
     TIMING_LINE_PATTERN = re.compile(r"^((?:\d+:)?\d+:\d+[.,]\d+)\s*-->\s*((?:\d+:)?\d+:\d+[.,]\d+)(.*)$")
@@ -101,7 +104,7 @@ class Subtitle(Track):
     def __init__(
         self,
         *args: Any,
-        codec: Optional[Subtitle.Codec] = None,
+        codec: Subtitle.Codec | None = None,
         cc: bool = False,
         sdh: bool = False,
         forced: bool = False,
@@ -189,33 +192,11 @@ class Subtitle(Track):
         if self.forced and (self.cc or self.sdh):
             raise ValueError("A text track cannot be CC/SDH as well as Forced.")
 
-        self.ass_style: Optional[pysubs2.SSAStyle] = None
-        self.ass_video_size: Optional[tuple[int, int]] = None
+        self.ass_style: pysubs2.SSAStyle | None = None
+        self.ass_video_size: tuple[int, int] | None = None
 
-        self.OnConverted: Optional[Callable[[Subtitle.Codec], None]] = None
-
-    def to_dict(self) -> dict[str, Any]:
-        data = super().to_dict()
-        data.update(
-            {
-                "codec": self.codec.name if self.codec else None,
-                "cc": self.cc,
-                "sdh": self.sdh,
-                "forced": self.forced,
-            }
-        )
-        return data
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Subtitle:
-        kwargs = Track.base_kwargs_from_dict(data)
-        return cls(
-            **kwargs,
-            codec=Subtitle.Codec[data["codec"]] if data.get("codec") else None,
-            cc=data.get("cc", False),
-            sdh=data.get("sdh", False),
-            forced=data.get("forced", False),
-        )
+        # Called after Track has been converted to another format
+        self.OnConverted: Callable[[Subtitle.Codec], None] | None = None
 
     @property
     def mux_language(self) -> Language:
@@ -241,7 +222,7 @@ class Subtitle(Track):
         """The subtitle type that the config names: "forced", "sdh" (CC counts as SDH) or "normal"."""
         return "forced" if self.forced else "sdh" if (self.sdh or self.cc) else "normal"
 
-    def get_track_name(self) -> Optional[str]:
+    def get_track_name(self) -> str | None:
         """Return the base Track Name."""
         track_name = super().get_track_name() or ""
         flag = self.cc and "CC" or self.sdh and "SDH" or self.forced and "Forced"
@@ -255,14 +236,17 @@ class Subtitle(Track):
         self,
         session: AnySession,
         prepare_drm: partial,
-        max_workers: Optional[int] = None,
-        progress: Optional[partial] = None,
+        max_workers: int | None = None,
+        progress: partial | None = None,
         *,
-        cdm: Optional[object] = None,
+        cdm: object | None = None,
         no_proxy_download: bool = False,
-        proxy_download: Optional[str] = None,
+        proxy_download: str | None = None,
         adaptive_workers: bool = False,
         download_processes: int = 1,
+        on_segments: Callable[[Track, list[Any]], None] | None = None,
+        sample_decrypter: Callable[[int], bytes | SampleDecrypter] | None = None,
+        fairplay_bridge: bool = False,
     ) -> None:
         super().download(
             session,
@@ -274,6 +258,9 @@ class Subtitle(Track):
             proxy_download=proxy_download,
             adaptive_workers=adaptive_workers,
             download_processes=download_processes,
+            on_segments=on_segments,
+            sample_decrypter=sample_decrypter,
+            fairplay_bridge=fairplay_bridge,
         )
         if not self.path:
             return
@@ -302,7 +289,7 @@ class Subtitle(Track):
                     text = merge_segmented_webvtt(
                         text,
                         segment_durations=self.data["hls"]["segment_durations"],
-                        timescale=1,
+                        timescale=1,  # ?
                     )
 
             text = Subtitle.sanitize_webvtt_timestamps(text)
@@ -322,6 +309,7 @@ class Subtitle(Track):
                     subtitle_text = pycaption.WebVTTWriter().write(caption_set)
                     self.path.write_text(subtitle_text, encoding="utf8")
                 except pycaption.exceptions.CaptionReadNoCaptions:
+                    # some renditions carry headers but no cues; write them out rather than fail the download
                     self.path.write_text(text, encoding="utf8")
                 except pycaption.exceptions.CaptionReadSyntaxError:
                     text = Subtitle.sanitize_webvtt(text)
@@ -332,6 +320,7 @@ class Subtitle(Track):
                         subtitle_text = pycaption.WebVTTWriter().write(caption_set)
                         self.path.write_text(subtitle_text, encoding="utf8")
                     except Exception:
+                        # Keep the sanitized version even if parsing failed
                         self.path.write_text(text, encoding="utf8")
 
     def dash_offset_ms(self) -> tuple[int, int]:
@@ -343,6 +332,8 @@ class Subtitle(Track):
             return 0, 0
         from unshackle.core.manifests import DASH
 
+        # SegmentBase/SegmentList offsets and later periods of a multi-period MPD are not read;
+        # add them when a stream needs it.
         dash = self.data["dash"]
         template = DASH.merge_segment_templates(dash["adaptation_set"], dash["representation"])
         if template is None:
@@ -390,7 +381,7 @@ class Subtitle(Track):
             kept.append(caption)
 
     @staticmethod
-    def first_cue_start(caption_set: pycaption.CaptionSet) -> Optional[int]:
+    def first_cue_start(caption_set: pycaption.CaptionSet) -> int | None:
         """The start of the first cue, in microseconds, looking past empty languages; None with no cues."""
         return next(
             (c.start for language in caption_set.get_languages() for c in caption_set.get_captions(language)[:1]),
@@ -417,9 +408,9 @@ class Subtitle(Track):
             origin = ism["segment_times"][0] * 1_000_000 // ism["timescale"]
             relative = any(
                 (first := Subtitle.first_cue_start(fragment)) is not None and first < previous
-                for previous, fragment in zip(starts, fragments[1:])
+                for previous, fragment in zip(starts, fragments[1:], strict=False)
             )
-            for start, fragment in zip(starts, fragments):
+            for start, fragment in zip(starts, fragments, strict=True):
                 shift = (start if relative else 0) - origin
                 for language in fragment.get_languages():
                     kept = captions[language]
@@ -470,6 +461,7 @@ class Subtitle(Track):
         Cue times are already absolute, but SubtitleEdit reads the header and offsets
         every cue by it during conversion.
         """
+        # IGNORECASE: SubtitleEdit matches the header case-insensitively, so must the strip
         return re.sub(r"^[ \t]*X-TIMESTAMP-MAP[^\n]*\n?", "", text, flags=re.MULTILINE | re.IGNORECASE)
 
     @staticmethod
@@ -562,6 +554,7 @@ class Subtitle(Track):
                 return 0
             sec_parts = s.split(".")
             secs = int(sec_parts[0])
+            # Handle variable millisecond digits (e.g., .5 = 500ms, .50 = 500ms, .500 = 500ms)
             ms = int(sec_parts[1].ljust(3, "0")[:3]) if len(sec_parts) > 1 else 0
             return int(h) * 3600000 + int(m) * 60000 + secs * 1000 + ms
         except (ValueError, IndexError):
@@ -635,7 +628,7 @@ class Subtitle(Track):
             match = Subtitle.TIMING_LINE_PATTERN.match(line)
             if match:
                 start_str, end_str, settings = match.groups()
-                line_pos = 100.0
+                line_pos = 100.0  # Default to bottom
                 line_match = Subtitle.LINE_POS_PATTERN.search(settings)
                 if line_match:
                     pos_str = line_match.group(1).rstrip("%")
@@ -661,6 +654,7 @@ class Subtitle(Track):
             else:
                 i += 1
 
+        # Merge overlapping cues (within 50ms of each other with same end time)
         merged_cues = []
         i = 0
         while i < len(cues):
@@ -726,6 +720,7 @@ class Subtitle(Track):
         Returns:
             Sanitized WebVTT text
         """
+        # Make sure we have a proper WEBVTT header
         if not text.strip().startswith("WEBVTT"):
             text = "WEBVTT\n\n" + text
 
@@ -799,7 +794,7 @@ class Subtitle(Track):
         names case-insensitively, and prefers a mixed-case spelling over an all-lowercase one.
         """
         names: set[str] = set()
-        name_index = 1
+        name_index = 1  # ASS default Style order: Name, Fontname, ...
         in_styles = False
         for line in text.splitlines():
             stripped = line.strip()
@@ -830,6 +825,7 @@ class Subtitle(Track):
 
     @staticmethod
     def parse(data: bytes, codec: Subtitle.Codec) -> pycaption.CaptionSet:
+        """Parse a subtitle, without the XML declaration of a TTML file, which makes bs4 warn when pycaption reads it."""
         if not isinstance(data, bytes):
             raise ValueError(f"Subtitle data must be parsed as bytes data, not {type(data).__name__}")
 
@@ -838,7 +834,7 @@ class Subtitle(Track):
                 text = try_ensure_utf8(data).decode("utf8")
                 caption_set = pycaption.SRTReader().read(text)
             elif codec == Subtitle.Codec.fTTML:
-                caption_lists: dict[Optional[str], pycaption.CaptionList] = defaultdict(pycaption.CaptionList)
+                caption_lists: dict[str | None, pycaption.CaptionList] = defaultdict(pycaption.CaptionList)
                 for segment in (
                     Subtitle.parse(payload, Subtitle.Codec.TimedTextMarkupLang)
                     for payload in Subtitle.mdat_payloads(data)
@@ -849,12 +845,14 @@ class Subtitle(Track):
                 caption_set = pycaption.CaptionSet(caption_lists)
             elif codec == Subtitle.Codec.TimedTextMarkupLang:
                 text = try_ensure_utf8(data).decode("utf8")
+                text = re.sub(r"(?i)^[^<]*<\?xml\s[^>]*>", "", text)
                 text = text.replace("tt:", "")
                 text = re.sub(
                     r"tts:(?:extent|origin|padding)=(\"[^\"]*\"|'[^']*')",
                     lambda m: re.sub(r"(?<=\d)[vr][wh]\b", "%", m[0]),
                     text,
                 )
+                # negative size values aren't allowed in TTML/DFXP spec, replace with 0
                 text = re.sub(r"-(\d+(?:\.\d+)?)(px|em|%|c|pt)", r"0\2", text)
                 caption_set = pycaption.DFXPReader().read(text)
             elif codec == Subtitle.Codec.fVTT:
@@ -868,8 +866,10 @@ class Subtitle(Track):
                 text = Subtitle.space_webvtt_headers(text)
                 caption_set = pycaption.WebVTTReader().read(text)
             elif codec == Subtitle.Codec.SAMI:
+                # Use subby for SAMI parsing
                 converter = SAMIConverter()
                 srt_subtitles = converter.from_bytes(data)
+                # Convert SRT back to CaptionSet for compatibility
                 srt_text = str(srt_subtitles).encode("utf8")
                 caption_set = Subtitle.parse(srt_text, Subtitle.Codec.SubRip)
             elif codec == Subtitle.Codec.SCC:
@@ -880,12 +880,14 @@ class Subtitle(Track):
             else:
                 raise ValueError(f'Unknown Subtitle format "{codec}"...')
         except pycaption.exceptions.CaptionReadSyntaxError as e:
-            raise SyntaxError(f'A syntax error has occurred when reading the "{codec}" subtitle: {e}')
+            raise SyntaxError(f'A syntax error has occurred when reading the "{codec}" subtitle: {e}') from e
         except pycaption.exceptions.CaptionReadNoCaptions:
             return pycaption.CaptionSet({"en": []})
 
+        # remove empty caption lists or some code breaks, especially if it's the first list
         for language in caption_set.get_languages():
             if not caption_set.get_captions(language):
+                # noinspection PyProtectedMember
                 del caption_set._captions[language]
 
         return caption_set
@@ -929,7 +931,7 @@ class Subtitle(Track):
         return "\n".join(sanitized_lines)
 
     @staticmethod
-    def space_webvtt_headers(data: Union[str, bytes]) -> str:
+    def space_webvtt_headers(data: str | bytes) -> str:
         """
         Space out the WEBVTT Headers from Captions.
 
@@ -992,7 +994,7 @@ class Subtitle(Track):
             caption_set.set_captions(lang, filtered_captions)
 
     @staticmethod
-    def merge_segmented_wvtt(data: bytes, period_start: float = 0.0) -> tuple[CaptionList, Optional[str]]:
+    def merge_segmented_wvtt(data: bytes, period_start: float = 0.0) -> tuple[CaptionList, str | None]:
         """
         Convert Segmented DASH WebVTT cues into a pycaption Caption List.
         Also returns an ISO 639-2 alpha-3 language tag if available.
@@ -1003,13 +1005,18 @@ class Subtitle(Track):
         """
         captions = CaptionList()
 
+        # init:
         saw_wvtt_box = False
         timescale = None
         language = None
 
+        # media:
+        # > tfhd
         default_duration = None
+        # > tfdt
         saw_tfdt_box = False
         base_time = 0
+        # > trun
         saw_trun_box = False
         samples: list[Any] = []
 
@@ -1021,12 +1028,14 @@ class Subtitle(Track):
                 if hasattr(child, "entries"):
                     yield from flatten_boxes(child.entries)
                     del child["entries"]
+                # some boxes (mainly within 'entries') uses format not type
                 child["type"] = child.get("type") or child.get("format")
                 yield child
 
         with PYMP4_LOCK:
             boxes = MP4.parse_stream(BytesIO(data))
         for box in flatten_boxes(boxes):
+            # init
             if box.type == b"mdhd":
                 timescale = box.timescale
                 language = box.language
@@ -1034,7 +1043,9 @@ class Subtitle(Track):
             if box.type == b"wvtt":
                 saw_wvtt_box = True
 
+            # media
             if box.type == b"styp":
+                # styp opens a new segment, so reset per-segment fragment state
                 default_duration = None
                 saw_tfdt_box = False
                 base_time = 0
@@ -1067,7 +1078,7 @@ class Subtitle(Track):
                     vttc_boxes = MP4.parse_stream(BytesIO(box.data))
                 current_time = base_time + period_start
 
-                for sample, vttc_box in zip(samples, vttc_boxes):
+                for sample, vttc_box in zip(samples, vttc_boxes, strict=False):
                     duration = sample.sample_duration or default_duration
                     if sample.sample_composition_time_offsets:
                         current_time += sample.sample_composition_time_offsets
@@ -1077,9 +1088,10 @@ class Subtitle(Track):
                     current_time = end_time
 
                     if vttc_box.type == b"vtte":
+                        # vtte is a vttc that's empty, skip
                         continue
 
-                    layout: Optional[Layout] = None
+                    layout: Layout | None = None
                     nodes: list[CaptionNode] = []
 
                     for cue_box in vttc_box.children:
@@ -1112,7 +1124,7 @@ class Subtitle(Track):
         return captions, language
 
     def sample_slice(
-        self, starts: Sequence[float], timescale: float = 1, window: Optional[tuple[int, int]] = None
+        self, starts: Sequence[float], timescale: float = 1, window: tuple[int, int] | None = None
     ) -> slice:
         """Return the segments of ``window`` plus one segment on each side.
 
@@ -1172,7 +1184,7 @@ class Subtitle(Track):
                 stripped.save(self.path)
             return
         elif sdh_method == "subtitleedit" and binaries.SubtitleEdit:
-            pass
+            pass  # Continue to SubtitleEdit section below
         elif sdh_method == "auto":
             if self.codec == Subtitle.Codec.SubRip:
                 try:
@@ -1183,7 +1195,7 @@ class Subtitle(Track):
                     if status is True:
                         stripped.save(self.path)
                     return
-                except Exception as e:
+                except Exception as e:  # Fall through to other methods
                     logging.getLogger("Subtitle").debug(f"subby SDH strip failed, falling back: {e!r}")
 
         conversion_method = config.subtitle.get("conversion_method", "auto")
@@ -1196,25 +1208,19 @@ class Subtitle(Track):
 
             assert self.codec is not None
             output_format = SUBTITLE_EDIT_FORMATS.get(self.codec, self.codec.name.lower())
-            se_start = time.monotonic()
-            subprocess.run(
+            run_tool(
+                "SubtitleEdit",
                 subtitleedit_args(
                     binaries.SubtitleEdit, self.path, output_format, output_folder=self.path.parent, remove_hi=True
                 ),
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            log_tool_run(
                 "SubtitleEdit strip SDH",
-                "SubtitleEdit",
-                0,
-                duration_ms=round((time.monotonic() - se_start) * 1000, 1),
                 format=output_format,
             )
         else:
             styled_codec = self.codec if self.ass_style else None
             if config.subtitle.get("convert_before_strip", True) and self.codec != Subtitle.Codec.SubRip:
+                # Filter reads SRT only; force the (possibly lossy) conversion so content and
+                # codec label stay in sync. convert() relabels path/codec only on real conversion.
                 self.convert(Subtitle.Codec.SubRip, forced=True)
 
             try:
@@ -1225,6 +1231,8 @@ class Subtitle(Track):
                     )
                 except ValueError as e:
                     if "too many values to unpack" in str(e):
+                        # Retry without name removal if the error is due to multiple colons in time references
+                        # This can happen with lines like "at 10:00 and 2:00"
                         sub = Subtitles(self.path)
                         sub.filter(
                             rm_fonts=True, rm_ast=True, rm_music=True, rm_effects=True, rm_names=False, rm_author=True
@@ -1232,7 +1240,7 @@ class Subtitle(Track):
                     else:
                         raise
                 sub.save()
-            except (IOError, OSError) as e:
+            except OSError as e:
                 if "is not valid subtitle file" in str(e):
                     log = logging.getLogger("Subtitle")
                     log.warning(f"Failed to strip SDH from {self.path.name}, keeping it as is: {e}")
@@ -1250,27 +1258,19 @@ class Subtitle(Track):
             raise ValueError("You must download the subtitle track first.")
 
         if not binaries.SubtitleEdit:
-            raise EnvironmentError("SubtitleEdit executable not found...")
+            raise OSError("SubtitleEdit executable not found...")
 
         from unshackle.core.tracks.subtitle_convert import SUBTITLE_EDIT_FORMATS, subtitleedit_args
 
         assert self.codec is not None
         output_format = SUBTITLE_EDIT_FORMATS.get(self.codec, self.codec.name.lower())
 
-        se_start = time.monotonic()
-        subprocess.run(
+        run_tool(
+            "SubtitleEdit",
             subtitleedit_args(
                 binaries.SubtitleEdit, self.path, output_format, output_folder=self.path.parent, reverse_rtl=True
             ),
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        log_tool_run(
             "SubtitleEdit reverse RTL",
-            "SubtitleEdit",
-            0,
-            duration_ms=round((time.monotonic() - se_start) * 1000, 1),
             format=output_format,
         )
 
