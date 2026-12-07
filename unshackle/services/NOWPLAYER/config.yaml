@@ -1,0 +1,30 @@
+# Config for the NOWPLAYER service.
+# Access in code as self.config["endpoints"]["..."]; never hardcode URLs in code.
+# Client values come from the source service_nowplayer.py. The device id,
+# app id and login-token constants are public client constants from that
+# source, not user secrets: credentials come from unshackle.yaml and
+# cookies from Cookies/NOWPLAYER.txt.
+
+endpoints:
+  # Session validation / profile lookup (updateSession).
+  update_session: https://npxapi.nowtv.now.com/15/8/updateSession
+  # Username/password login; sets the NOWSESSIONID cookie.
+  auth: https://id.now.com/nowidform/auth
+  # Movie detail by product id.
+  product_detail: https://catalogapi.nowtv.now.com/CatalogEngine/getVodProductDetail
+  # Series detail by series id.
+  series_detail: https://catalogapi.nowtv.now.com/CatalogEngine/getVodSeriesDetail
+  # Playback URL (+ drmToken, optional asset4K) for one title.
+  vod_url: https://npxapi.nowtv.now.com/15/8/getVodURL
+  # Widevine license wrapper; JSON rawLicenseRequestBase64 + drmToken.
+  license: https://fwp.now.com/wrapperWV
+
+client:
+  user_agent: "Mozilla/5.0 (Linux; Android 11; SHIELD Android TV Build/RQ1A.210105.003; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/127.0.6533.64 Mobile Safari/537.36"
+  device_id: "20220c12-1a76-57b5-b3eb-6da837d2474d"
+  app_id: "150"
+  # Login token derivation (PBKDF2-HMAC-SHA256), as in the source.
+  token_app: "com.pccw.nowplayer"
+  token_salt: "jeFCeIwLDUj@&3Fa/@362&z^@xB(zWRz"
+  pbkdf2_iterations: 10000
+  pbkdf2_dklen: 33
