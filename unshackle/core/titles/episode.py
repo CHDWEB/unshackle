@@ -157,6 +157,7 @@ class Episode(Title):
         """Build template context dictionary from MediaInfo."""
         context = self.build_base_template_context(media_info, show_service)
         context["title"] = self.title.replace("$", "S")
+        context["title_en"] = (getattr(self, "out_title_en", None) or self.title).replace("$", "S")
         context["year"] = self.year or ""
         context["season"] = f"S{self.season:02}"
         context["episode"] = f"E{self.number:02}"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import logging
 import os
 import random
@@ -79,6 +80,7 @@ from unshackle.core.proxies.resolve import (
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.run_plan import PlanError, RunOutcome, RunStopped, bitrate_range, check_options
 from unshackle.core.service import grow_session_pool
+from unshackle.core.subtitle_zhconvert import complete_zh_subtitles
 from unshackle.core.services import ROUTING_PARAMS, Services
 from unshackle.core.temp import low_free_space, temp_root, with_task_temp
 from unshackle.core.title_metadata import Enrichment, TitleMetadata, apply_enrich
@@ -515,6 +517,16 @@ class DiskCheck:
                     f"Temp volume {self.temp} has {filesize.decimal(self.free)} free, "
                     f"the selected tracks need about {filesize.decimal(need)}"
                 )
+
+
+def parse_out_number(value: str | None, prefix: str, option: str) -> int | None:
+    """Parse an --out-s/--out-e value: ``S3``, ``S03`` and ``3`` all mean 3 (likewise E)."""
+    if value is None:
+        return None
+    match = re.fullmatch(rf"\s*{prefix}?\s*(\d+)\s*", str(value), re.IGNORECASE)
+    if not match:
+        raise click.UsageError(f"{option} expects {prefix}3, {prefix}03 or 3, got {value!r}")
+    return int(match.group(1))
 
 
 class dl:
@@ -997,6 +1009,34 @@ class dl:
         help="Treat the title as daily/date-based content and fill missing air dates from TVDB during --enrich.",
     )
     @click.option(
+        "--out-title-en",
+        type=str,
+        default=None,
+        help="English title for output naming; fills the {title_en} template variable "
+        "(which falls back to {title} when this is not given).",
+    )
+    @click.option(
+        "--out-year",
+        type=int,
+        default=None,
+        help="Override the release year used for output naming.",
+    )
+    @click.option(
+        "--out-s",
+        type=str,
+        default=None,
+        help="Override the season number used for output naming, e.g. S3, S03 or 3. "
+        "Applied after -w selection, so -w still uses the service's season numbers.",
+    )
+    @click.option(
+        "--out-e",
+        type=str,
+        default=None,
+        help="Override the episode number used for output naming, e.g. E1, E01 or 1. "
+        "With several episodes selected, numbering continues sequentially from this number. "
+        "Applied after -w selection, so -w still uses the service's episode numbers.",
+    )
+    @click.option(
         "--imdb",
         "imdb_id",
         type=str,
@@ -1328,6 +1368,10 @@ class dl:
         enrich = ctx.params.get("enrich", enrich)
         daily = ctx.params.get("daily", daily)
         output_dir = ctx.params.get("output_dir", output_dir)
+        out_title_en = ctx.params.get("out_title_en")
+        out_year = ctx.params.get("out_year")
+        out_s = ctx.params.get("out_s")
+        out_e = ctx.params.get("out_e")
 
         self.profile = profile
         self.proxy_requested = bool(proxy)
@@ -1341,6 +1385,10 @@ class dl:
         self.enrich = enrich
         self.daily = daily
         self.output_dir = output_dir
+        self.out_title_en = out_title_en.strip() if isinstance(out_title_en, str) and out_title_en.strip() else None
+        self.out_year = out_year
+        self.out_season = parse_out_number(out_s, "S", "--out-s")
+        self.out_episode = parse_out_number(out_e, "E", "--out-e")
 
         if self.daily and not self.enrich:
             self.log.warning("--daily takes TVDB air dates only with --enrich")
@@ -1564,6 +1612,41 @@ class dl:
         # needs to be added this way instead of @cli.result_callback to be
         # able to keep `self` as the first positional
         self.cli._result_callback = self.cli_result
+
+    def _apply_output_overrides(self, titles: Any, wanted: Collection[str]) -> None:
+        """Apply --out-title-en/--out-year/--out-s/--out-e to the selected titles.
+
+        Runs after --select-titles, --latest-episode(s) and -w selection are settled,
+        so selection always uses the service's own season/episode numbers and the
+        overrides only affect output naming. --out-e numbers several episodes
+        sequentially from the given number; split parts of one episode keep one number.
+        """
+        if not (
+            self.out_title_en
+            or self.out_year is not None
+            or self.out_season is not None
+            or self.out_episode is not None
+        ):
+            return
+        next_episode = self.out_episode
+        last_episode_key: tuple[int, int] | None = None
+        for title in titles:
+            if not title_wanted(title, wanted):
+                continue
+            if self.out_title_en:
+                title.out_title_en = self.out_title_en
+            if self.out_year is not None and hasattr(title, "year"):
+                title.year = self.out_year
+            if isinstance(title, Episode):
+                key = (title.season, title.number)
+                if self.out_season is not None:
+                    title.season = self.out_season
+                if next_episode is not None:
+                    if key != last_episode_key:
+                        if last_episode_key is not None:
+                            next_episode += 1
+                        last_episode_key = key
+                    title.number = next_episode
 
     def cli_result(self, *args: Any, **kwargs: Any) -> RunOutcome:
         """Run :meth:`result` for the CLI and exit 1 when a download failed, unless a signal already stops the run."""
@@ -1981,6 +2064,8 @@ class dl:
             self.log.info(f"Latest episode mode: Selecting {picked}")
             # replaces -w; a base SxE key selects every part of a split episode
             wanted = [f"{season}x{number}" for season, number in latest_keys]
+
+        self._apply_output_overrides(titles, wanted)
 
         from unshackle.core.download_archive import DownloadArchive, archive_entries
 
@@ -2474,6 +2559,12 @@ class dl:
                             no_proxy_download=no_proxy_download,
                             proxy_download=proxy_download,
                         )
+
+                    # FanHuaJi: fill a missing Simplified/Traditional Chinese subtitle
+                    # from the other side, before sidecars, format conversion and muxing
+                    # so the converted track goes through the same later steps.
+                    if complete_zh_subtitles(title.tracks, log=self.log):
+                        self.log.info("Added converted Chinese subtitle track(s) via FanHuaJi")
 
                     if (
                         len(self.skipped_subtitles) > skipped_before

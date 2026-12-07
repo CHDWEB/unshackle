@@ -52,6 +52,7 @@ class Movie(Title):
         """Build template context dictionary from MediaInfo."""
         context = self.build_base_template_context(media_info, show_service)
         context["title"] = self.name.replace("$", "S")
+        context["title_en"] = (getattr(self, "out_title_en", None) or self.name).replace("$", "S")
         context["year"] = self.year or ""
         return context
 

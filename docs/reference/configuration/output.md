@@ -57,13 +57,14 @@ single-string `folder` template, which still fills it in for the titles that hav
 | Variable | Meaning | Example |
 |---|---|---|
 | `title` | Title name (movie/show/song name; `$` is rendered as `S`) | `The Show` |
+| `title_en` | English title from `--out-title-en`; falls back to `title` when not given (movies and series) | `The Show` |
 | `title_type` | Media kind of the title | `movie`, `series`, `music` |
 | `year` | Release year | `2024` |
 | `source` | Service tag / class name (empty with `--no-source`) | `EXAMPLE` |
 | `quality` | Standard resolution with scan suffix | `1080p`, `2160p`, `576i` |
 | `resolution` | Standard resolution number only | `1080` |
 | `video` | Video codec; rename it with [`codec_names`](#codec_names) | `H.264`, `H.265` |
-| `hdr` | Dynamic-range label | `HDR`, `HDR10P`, `DV`, `DV.HDR`, `DV.HDR10P`, `DV.HDRVivid`, `HDRVivid`, `HLG` |
+| `hdr` | Dynamic-range label | `HDR`, `HDR10`, `HDR10+`, `DV`, `DV.HDR10`, `DV.HDR10+`, `DV.HDRVivid`, `HDRVivid`, `HLG` |
 | `hfr` | High frame rate marker (frame rate > 30) | `HFR` |
 | `3d` | Stereoscopic 3D marker (MV-HEVC video) | `3D` |
 | `edition` | Edition label from the track, if any | `Directors Cut` |
@@ -235,7 +236,7 @@ order and the first match wins. If no rule matches, the global `tag` stays.
 tag_rules:
   - when: { title_type: movie, lang_tag: SUBBED }
     tag: SUBMOVIES
-  - when: { quality: 2160p, hdr: [DV, DV.HDR, DV.HDR10P, HDR, HDR10P] }
+  - when: { quality: 2160p, hdr: [DV, DV.HDR10, DV.HDR10+, HDR, HDR10, HDR10+] }
     tag: UHDGROUP
 ```
 
@@ -257,10 +258,9 @@ Put the more specific rules first, because unshackle stops at the first match.
 
 !!! warning "Match `hdr` on the exact value"
     Matching is exact, and `hdr` is a composite label for Dolby Vision titles: a DV title with
-    an HDR10 base layer gives `DV.HDR`, with an HDR10+ base layer `DV.HDR10P`, and with an HDR Vivid base
+    an HDR10 base layer gives `DV.HDR10`, with an HDR10+ base layer `DV.HDR10+`, and with an HDR Vivid base
     layer `DV.HDRVivid`. Plain `DV` does **not** match those. Name every variant you want, as the example above does. Note
-    also that HDR10 gives `HDR`, not `HDR10`, and so does a PQ video track with no HDR10
-    metadata. The full set of values is `HDR`, `HDR10P`, `DV`, `DV.HDR`, `DV.HDR10P`,
+    also that a PQ video track with no HDR10 metadata gives `HDR`. The full set of values is `HDR`, `HDR10`, `HDR10+`, `DV`, `DV.HDR10`, `DV.HDR10+`,
     `DV.HDRVivid`, `HDRVivid`, and `HLG`, as listed in the
     [variable table](#template-variables).
 

@@ -35,11 +35,11 @@ LANGUAGE_MAX_DISTANCE = 5  # this is max to be considered "same", e.g., en, en-U
 LANGUAGE_EXACT_DISTANCE = 0  # exact match only, no variants
 VIDEO_CODEC_MAP = {"AVC": "H.264", "HEVC": "H.265", "VVC": "H.266"}
 DYNAMIC_RANGE_MAP = {
-    "HDR10": "HDR",
-    "HDR10+": "HDR10P",
+    "HDR10": "HDR10",
+    "HDR10+": "HDR10+",
     "Dolby Vision": "DV",
-    "HDR10 / HDR10+": "HDR10P",
-    "HDR10 / HDR10": "HDR",
+    "HDR10 / HDR10+": "HDR10+",
+    "HDR10 / HDR10": "HDR10",
     "HDR Vivid": "HDRVivid",
 }
 AUDIO_CODEC_MAP = {

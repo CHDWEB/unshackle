@@ -260,6 +260,7 @@ class Config:
 
         valid_variables = {
             "title",
+            "title_en",
             "year",
             "season",
             "episode",

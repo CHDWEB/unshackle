@@ -61,6 +61,7 @@ class Title:
         self.language = language
         self.data: Any = data
         self.anime: bool | None = None
+        self.out_title_en: str | None = None
         self.daily: bool | None = None
         self.metadata_provider: str | None = None
 
@@ -150,7 +151,7 @@ class Title:
                         and "PQ" in trc
                         and profile.startswith(("dvhe.07", "dvhe.08"))
                     ):
-                        base_layer = "HDR"
+                        base_layer = "HDR10"
                     if "HDR Vivid" in primary_video_track.hdr_format:
                         base_layer = DYNAMIC_RANGE_MAP["HDR Vivid"]
                     if base_layer and base_layer != "DV":
@@ -159,7 +160,7 @@ class Title:
                     context["hdr"] = DYNAMIC_RANGE_MAP["HDR Vivid"]
                 else:
                     context["hdr"] = DYNAMIC_RANGE_MAP.get(hdr_format, "")
-                    if context["hdr"] == "HDR" and any(v.range == Video.Range.HDR10P for v in self.tracks.videos[:1]):
+                    if context["hdr"] == "HDR10" and any(v.range == Video.Range.HDR10P for v in self.tracks.videos[:1]):
                         context["hdr"] = DYNAMIC_RANGE_MAP["HDR10+"]
             elif trc and "HLG" in trc:
                 context["hdr"] = "HLG"
