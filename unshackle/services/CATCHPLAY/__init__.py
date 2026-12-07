@@ -263,9 +263,9 @@ class CATCHPLAY(Service):
         real challenge. The license response is returned raw, as the
         source returned it to its CDM.
         """
-        license_info = (track.data or {}).get("license") or (
-            (title.data or {}).get("license") or {}
-        ).get(track.id)
+        license_info = track.data.get("license")
+        if not license_info and title.data:
+            license_info = (title.data.get("license") or {}).get(track.id)
         if not license_info:
             raise ValueError(
                 "No Widevine license info for this track - "
