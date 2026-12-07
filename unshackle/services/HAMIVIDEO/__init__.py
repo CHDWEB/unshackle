@@ -316,7 +316,6 @@ class HAMIVIDEO(Service):
         if response.get("returnCode") != "1":
             raise OSError(response.get("returnMessage", "getContentURL failed"))
         media_url = response["contentURL"]
-        self._store_license_url(title, response)
         if "m3u8" in media_url:
             # AES-128 (the source's service_hamivideo_m3u8_get_keys: GET
             # the key URI, bytes.fromhex(aes_iv[2:])) is already what
@@ -328,6 +327,7 @@ class HAMIVIDEO(Service):
                 language=title.language
             )
         if "mpd" in media_url:
+            self._store_license_url(title, response)
             return DASH.from_url(url=media_url, session=self.session).to_tracks(
                 language=title.language
             )
@@ -434,24 +434,27 @@ class HAMIVIDEO(Service):
             data={"session_id": self.session_id, "serial_no": self.serial_no}
         )
 
-    @staticmethod
-    def _store_license_url(title: Title_T, response: dict[str, Any]) -> None:
+    def _store_license_url(self, title: Title_T, response: dict[str, Any]) -> None:
         """Stash the DRM license URL on the title for Task 5.
 
-        The source stores it only on the DASH branch; storing it
-        whenever drmInfo is present is harmless for HLS (its DRM is
-        AES) and keeps the Widevine flow working either way.
+        Only called on the DASH branch, as in the source: HLS
+        responses carry a drmInfo whose licenseServerInfo has no
+        url (AES needs no license server), which crashed --list.
         """
-        drm_info = response.get("drmInfo")
-        if not drm_info:
+        drm_info = response.get("drmInfo") or []
+        first = drm_info[0] if drm_info else {}
+        server_url = (first.get("licenseServerInfo") or {}).get("url")
+        device_id = first.get("drmDeviceId")
+        if not server_url or not device_id:
+            self.log.warning(
+                " ! No Widevine license URL in drmInfo: "
+                f"{sorted(first.keys())} / "
+                f"{sorted((first.get('licenseServerInfo') or {}).keys())}"
+            )
             return
         if title.data is None:
             title.data = {}
-        title.data["licenseUrl"] = (
-            drm_info[0]["licenseServerInfo"]["url"]
-            + ":8063?deviceId="
-            + drm_info[0]["drmDeviceId"]
-        )
+        title.data["licenseUrl"] = f"{server_url}:8063?deviceId={device_id}"
 
     @staticmethod
     def _first_text(page: Any, xpath: str, default: str | None = None) -> str:
