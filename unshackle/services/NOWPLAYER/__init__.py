@@ -293,8 +293,8 @@ class NOWPLAYER(Service):
         if self.cookie is None or self.mup_id is None:
             raise OSError("Not authenticated - run authenticate() first")
         query = parse_qs(urlparse(self.title).query)
-        video_id = (query.get("id") or [None])[0]
-        video_type = (query.get("type") or [None])[0]
+        video_id = (query.get("id") or [""])[0]
+        video_type = (query.get("type") or [""])[0]
         if not video_id:
             raise ValueError("Could not parse a title ID - the URL needs an id parameter")
         if not video_type:
