@@ -1,0 +1,38 @@
+# Config for the MYTVSUPER service.
+# Access in code as self.config["endpoints"]["..."]; never hardcode URLs in code.
+# Client values come from the source service_mytvsuper.py. The checkout
+# authorization, boss client token, activation id and device profile are
+# public client constants from that source, not user secrets: the source
+# service has no account login.
+
+endpoints:
+  # Programme page carrying __NEXT_DATA__ programmeData.
+  programme_page: "https://www.mytvsuper.com/tc/programme/{slug}"
+  # Programme detail (genre, year/area tags, episode groups).
+  programme_details: https://content-api.mytvsuper.com/v1/programme/details
+  # Episode list for one programme.
+  episode_list: https://content-api.mytvsuper.com/v1/episode/list
+  # Playback checkout (content_id, profiles, subtitles).
+  checkout: https://user-api.mytvsuper.com/v1/video/checkout
+  # Boss device activation; returns the customer token for licensing.
+  activation: https://api.boss.tvb.com/frontend/activation/pair/v2
+  # Widevine license proxy; contentid query parameter.
+  license: https://wv.drm.tvb.com/wvproxy/mlicense
+
+client:
+  user_agent: "Ktor client"
+  checkout_platform: "lg_tv"
+  checkout_authorization: "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJib3NzX2lkIjoiNDEzNTMxMTE1IiwiZGV2aWNlX3Rva2VuIjoiRWJQdVhqMXE2TFpjWFdFWHg4bWhBS3RaIiwiZGV2aWNlX2lkIjoiNzQ4ODU2NjM5NzIxMjcyMzE3MzY5NDY1NDAiLCJkZXZpY2VfdHlwZSI6IndlYiIsImRldmljZV9vcyI6ImJyb3dzZXIiLCJkcm1faWQiOiJZMlU1WVRFNE5HWXRZMlJoT1MwMFptTXpMVGcxTkdZdE9HVXlaRFJrTURNelpqUmwiLCJleHRyYSI6eyJwcm9maWxlX2lkIjoxfSwiaWF0IjoxNzcyMDI3NDc0LCJleHAiOjE3NzIwMzEwNzR9.maPgYwLCSnAxrNLSiQomThpu83xSorrmxIVu9iuzIJY-L_1FbDGaeU8x76_b43HlFOc4oD5odHQ699gF6SV8EexyHOXlmFUIIidn862FNHO46vzB2CBQ27byh2-SaacznqUoNxqjAeUPyg0RNqEeXbiNymM_B4_2lsjBrOegqvzWRPrfEO5CR-rsrNknOjyW4gwdia9wGICpkSqNS5d9aHz3GwJXGnMP1HHDuqX3ZCIdTRJLdhYRJtony-x_Yyv09AaIo0L3FpFecUceBVn8HHbAEslstpxdxA9285cG2pjWVcuqF9Fb8P3V2C2cCGyyglDQ8uEdEoI1QHIYubwcAoLZ9kzgo0orXqday_ruGlOvb_xVMDoBq3xnKrR02vYXuhlPfhzNcrSMRnXx92ZxGRSKse2E3q6r0l5hGEp51PlYidkNtQzVSbR9iXOwdvRMHe4Ipj3qEYzQ83ipDXVpr4wVJmcbYL4RcyF8IOrqF7pj_N-QZZhSjS8L_IFawwNZ61yXyehXzcBvubEICxzsW5lRDNvY5bgVSXnYvriPwcGBWhHnPhVcq7uCfj7dEUYMPkrHmcvfcnrmxAEXYf27UdRE8CkV0e7xtvbUYdhQsgU1KXNXJA7iA5tuPKCd48cyQpGW9hbaYk_bS9yQIZzQunGqMkOsouJgdkZlyx-qKaQ"
+  boss_client_token: "a31ab5b360701187183dd943a27bb0ad41d8e8f6"
+  activation_id: "723774738"
+  device:
+    type: "apps"
+    id: "0123456789012345"
+    manufacturer: "samsung"
+    os: "Android"
+    os_version: "12"
+    model: "SM-G998B"
+    device_name: "SM-G998B"
+  license_user_agent: "Mozilla/5.0 (Linux; Android 12; SM-G998B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/97.0.4692.98 Mobile Safari/537.36"
+  license_service_id: "super"
+  license_client_platform: "stb"
