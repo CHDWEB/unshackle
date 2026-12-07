@@ -237,7 +237,9 @@ class HAMIVIDEO(Service):
         page = lxml_html.fromstring(html_text)
 
         original_title = self._first_text(
-            page, f"//*[{_has_class('webMode')}]//*[{_has_class('title')}]/h3"
+            page,
+            f"//*[{_has_class('webMode')}]//*[{_has_class('title')}]"
+            "/*[self::h1 or self::h3]",
         )
         year_text = self._first_text(
             page,
