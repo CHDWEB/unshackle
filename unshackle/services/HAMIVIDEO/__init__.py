@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
+import pathlib
 import re
+import tempfile
 import time
+import webbrowser
 from http.cookiejar import CookieJar
 from typing import Any
 from urllib.parse import quote
@@ -28,11 +30,20 @@ def _has_class(cls: str) -> str:
     return f"contains(concat(' ', normalize-space(@class), ' '), ' {cls} ')"
 
 
-def _terminal_qr(content: str) -> str:
-    """Render *content* as a compact QR code for the terminal, locally."""
-    out = io.StringIO()
-    segno.make(content, error="m").terminal(out=out, compact=True)
-    return out.getvalue().rstrip("\n")
+def _open_qr_image(content: str) -> pathlib.Path:
+    """Save *content* as a local QR PNG and open it for scanning.
+
+    A terminal rendering depends on the terminal's font metrics and
+    colour scheme, which can stretch or invert the code; an image
+    file is square and black-on-white everywhere.
+    """
+    with tempfile.NamedTemporaryFile(
+        prefix="hamivideo-login-", suffix=".png", delete=False
+    ) as handle:
+        qr_path = pathlib.Path(handle.name)
+    segno.make(content, error="m").save(qr_path, kind="png", scale=8, border=4)
+    webbrowser.open(qr_path.as_uri())
+    return qr_path
 
 
 class HAMIVIDEO(Service):
@@ -146,14 +157,14 @@ class HAMIVIDEO(Service):
         qr_token = response["qrtokenInfo"]["qrtoken"]
         expire_time = response["qrtokenInfo"]["expireTime"]
         # The QR code encodes Hami's own TV-login URL. Generate it
-        # locally in the terminal; no short-link server is involved,
-        # so the token never leaves this machine except to Hami.
+        # locally as an image; no short-link server is involved, so
+        # the token never leaves this machine except to Hami.
         login_url = self.config["endpoints"]["tv_login"].format(
             qr_token=quote(qr_token, safe="")
         )
-        print(_terminal_qr(login_url))
+        qr_path = _open_qr_image(login_url)
         return self.wait_for_approval(
-            "Scan the QR code above with the Hami Video app, or open "
+            f"Scan the QR code in {qr_path} with the Hami Video app, or open "
             f"{login_url} (expires "
             f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(expire_time))})",
             check=lambda: self.poll_scan_login(qr_token),

@@ -36,6 +36,16 @@ def _make_service():
     return HAMIVIDEO(ctx, "246796")
 
 
+@pytest.fixture(autouse=True)
+def _no_qr_image(monkeypatch):
+    """Never open a real QR image during tests."""
+    from unshackle.services import HAMIVIDEO as hamivideo_module
+
+    monkeypatch.setattr(
+        hamivideo_module, "_open_qr_image", lambda content: pathlib.Path("qr.png")
+    )
+
+
 def _qr_token_response():
     return {
         "returnCode": "1",
@@ -82,16 +92,26 @@ def test_title_re_parses_share_url_and_bare_id():
     assert match.group("title_id") == "246796"
 
 
-def test_scan_login_posts_qr_token_request(responses_mock, capsys):
+def test_scan_login_posts_qr_token_request(responses_mock, monkeypatch):
+    from unshackle.services import HAMIVIDEO as hamivideo_module
+
+    opened = {}
+    monkeypatch.setattr(
+        hamivideo_module,
+        "_open_qr_image",
+        lambda content: opened.setdefault("content", content),
+    )
     service = _make_service()
     _register_login_flow(responses_mock)
 
     result = service.scan_login()
 
     assert result == {"session_id": "sess-1", "serial_no": "serial-1"}
-    # The QR code is generated locally in the terminal; no short-link
+    # The QR code is generated locally as an image; no short-link
     # server call is made.
-    assert "█" in capsys.readouterr().out
+    assert opened["content"] == (
+        "https://hamivideo.hinet.net//app/tvlogin.do?qrtoken=QRTOKEN123"
+    )
     assert all("64.64.253.92" not in call.request.url for call in responses_mock.calls)
 
     qr_call = responses_mock.calls[0]
