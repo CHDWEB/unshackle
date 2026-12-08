@@ -170,9 +170,11 @@ class CATCHPLAY(Service):
         data = json.loads(scripts[0].text_content())
         apollo = data["props"]["apolloState"]
         program_id = data["query"]["id"]
-        program = apollo[f"Program:{program_id}"]
+        # Some series pages do not include a direct Program:<query id>
+        # entry; their main program is only reachable through ROOT_QUERY.
+        program = apollo.get(f"Program:{program_id}")
 
-        if program.get("type") == "MOVIE":
+        if isinstance(program, dict) and program.get("type") == "MOVIE":
             return Movies(
                 [
                     Movie(
@@ -186,10 +188,37 @@ class CATCHPLAY(Service):
                 ]
             )
 
-        main_ref = apollo["ROOT_QUERY"][
+        root_query = apollo.get("ROOT_QUERY") or {}
+        main_ref_entry = root_query.get(
             f'getMainProgram({{"id":"{program_id}"}})'
-        ]["__ref"]
-        main_program = apollo[main_ref]
+        )
+        main_ref = (
+            main_ref_entry.get("__ref")
+            if isinstance(main_ref_entry, dict)
+            else None
+        )
+        main_program = apollo.get(main_ref) if main_ref else None
+        if not isinstance(main_program, dict):
+            # Fall back to the direct entry when it carries the series
+            # structure itself.
+            main_program = program if isinstance(program, dict) else None
+        if not isinstance(main_program, dict):
+            raise ValueError(
+                f"Could not find program {program_id} in the share page data"
+            )
+        if main_program.get("type") == "MOVIE":
+            return Movies(
+                [
+                    Movie(
+                        id_=program_id,
+                        service=self.__class__,
+                        name=self._program_title(main_program),
+                        year=self._year(main_program.get("releaseYear")),
+                        language=self._language(main_program),
+                        data={"url": share_url},
+                    )
+                ]
+            )
         title = self._program_title(main_program)
         language = self._series_language(apollo, main_program)
 
