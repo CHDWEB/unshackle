@@ -215,11 +215,21 @@ class CATCHPLAY(Service):
         title = self._program_title(main_program)
         language = self._series_language(apollo, main_program)
 
+        child_nodes = [
+            apollo[child["__ref"]]
+            for child in main_program.get("children") or []
+            if isinstance(child, dict) and child.get("__ref") in apollo
+        ]
+        # If the resolved program is a season itself, its children are
+        # episodes rather than seasons.
+        if child_nodes and not any(node.get("children") for node in child_nodes):
+            seasons = [main_program]
+        else:
+            seasons = child_nodes
+
         episodes = []
         year: int | None = None
-        for season_ref in main_program.get("children") or []:
-            season_id = season_ref["__ref"]
-            season = apollo[season_id]
+        for season in seasons:
             season_number = self._season_number(season)
             if year is None:
                 year = self._year(
@@ -241,6 +251,14 @@ class CATCHPLAY(Service):
                         data={"url": share_url},
                     )
                 )
+        if not episodes:
+            root_query = apollo.get("ROOT_QUERY") or {}
+            self.log.warning(
+                "CatchPlay share page resolved a program with no episodes "
+                f"for {program_id}; main program keys: {list(main_program)}; "
+                f"apolloState keys: {list(apollo)[:40]}; "
+                f"ROOT_QUERY keys: {list(root_query)[:40]}"
+            )
         return Series(episodes)
 
     def get_tracks(self, title: Title_T) -> Tracks:
@@ -354,9 +372,50 @@ class CATCHPLAY(Service):
         page variants: argument formatting and extra arguments differ,
         and some pages expose the program under a different query. Walk
         every __ref under ROOT_QUERY and score the targets instead of
-        depending on one exact key.
+        depending on one exact key. A candidate only counts when it is a
+        movie or carries episode structure (possibly via a parent
+        program), so a bare episode/related program is not mistaken for
+        the series and does not yield an empty title list.
         """
-        candidates: list[tuple[int, dict[str, Any]]] = []
+        # Parent map over Program entries: child ref -> parent ref.
+        parents: dict[str, str] = {}
+        for key, target in apollo.items():
+            if not isinstance(target, dict) or not key.startswith("Program:"):
+                continue
+            for child in target.get("children") or []:
+                if isinstance(child, dict) and isinstance(child.get("__ref"), str):
+                    parents.setdefault(child["__ref"], key)
+
+        def child_targets(target: dict[str, Any]) -> list[dict[str, Any]]:
+            result = []
+            for child in target.get("children") or []:
+                if isinstance(child, dict):
+                    node = apollo.get(child.get("__ref"))
+                    if isinstance(node, dict):
+                        result.append(node)
+            return result
+
+        def usable(target: dict[str, Any]) -> bool:
+            if target.get("type") == "MOVIE":
+                return True
+            children = child_targets(target)
+            if not children:
+                return False
+            # Main program -> seasons -> episodes, or a season itself.
+            return any(node.get("children") for node in children) or bool(
+                target.get("title")
+            )
+
+        def climb(ref: str) -> dict[str, Any] | None:
+            seen = set()
+            current = ref
+            while current in parents and current not in seen:
+                seen.add(current)
+                current = parents[current]
+            target = apollo.get(current)
+            return target if isinstance(target, dict) else None
+
+        candidates: list[tuple[int, str, dict[str, Any]]] = []
 
         def consider(context: str, ref: Any) -> None:
             if not isinstance(ref, str):
@@ -379,7 +438,7 @@ class CATCHPLAY(Service):
                 score += 5
             if ref == f"Program:{program_id}":
                 score += 100
-            candidates.append((score, target))
+            candidates.append((score, ref, target))
 
         def walk(context: str, value: Any) -> None:
             if isinstance(value, dict):
@@ -402,16 +461,35 @@ class CATCHPLAY(Service):
                 continue
             for field in ("id", "programId", "videoId"):
                 if str(target.get(field) or "") == program_id:
-                    candidates.append((120, target))
+                    candidates.append((120, key, target))
                     break
 
-        if candidates:
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            if candidates[0][0] > 0:
-                return candidates[0][1]
-        # Fall back to the direct entry when it carries the series
-        # structure itself.
-        return program if isinstance(program, dict) else None
+        if isinstance(program, dict):
+            candidates.append((90, f"Program:{program_id}", program))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for score, ref, target in candidates:
+            if score <= 0:
+                continue
+            if usable(target):
+                return target
+            ancestor = climb(ref)
+            if ancestor is not None and usable(ancestor):
+                return ancestor
+
+        # Last resort: any Program entry shaped like a main program
+        # (children that themselves have children, with a real title).
+        mains = []
+        for key, target in apollo.items():
+            if not isinstance(target, dict) or not key.startswith("Program:"):
+                continue
+            children = child_targets(target)
+            title = target.get("title") or {}
+            if children and any(node.get("children") for node in children):
+                if isinstance(title, dict) and (title.get("eng") or title.get("zho")):
+                    mains.append(target)
+        if len(mains) == 1:
+            return mains[0]
+        return None
 
     @staticmethod
     def _program_title(program: dict[str, Any]) -> str:
