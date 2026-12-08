@@ -64,6 +64,7 @@ def _pick_downloaded_subtitle(subtitles: list[Subtitle], script: str) -> Subtitl
 
 
 def _converted_path(source: Subtitle, target_language: str) -> Path:
+    assert source.path is not None
     source_path = Path(source.path)
     suffix = source_path.suffix or f".{source.codec.extension if source.codec else 'srt'}"
     return source_path.with_name(f"{source_path.stem}.{target_language}{suffix}")
@@ -85,6 +86,7 @@ def complete_zh_subtitles(tracks: Tracks, *, log: logging.Logger | None = None) 
     if (hans and hant) or (not hans and not hant):
         return 0
 
+    source: Subtitle | None
     if hans:
         source = hans
         target_language = "zh-Hant"
@@ -96,6 +98,7 @@ def complete_zh_subtitles(tracks: Tracks, *, log: logging.Logger | None = None) 
         target_name = "Simplified Chinese"
         converter = "Simplified"
 
+    assert source is not None and source.path is not None
     try:
         source_path = Path(source.path)
         source_text = source_path.read_text(encoding="utf-8-sig")
