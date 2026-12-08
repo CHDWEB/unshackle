@@ -170,11 +170,9 @@ class CATCHPLAY(Service):
         data = json.loads(scripts[0].text_content())
         apollo = data["props"]["apolloState"]
         program_id = data["query"]["id"]
-        # Some series pages do not include a direct Program:<query id>
-        # entry; their main program is only reachable through ROOT_QUERY.
-        program = apollo.get(f"Program:{program_id}")
+        program = apollo[f"Program:{program_id}"]
 
-        if isinstance(program, dict) and program.get("type") == "MOVIE":
+        if program.get("type") == "MOVIE":
             return Movies(
                 [
                     Movie(
@@ -188,48 +186,18 @@ class CATCHPLAY(Service):
                 ]
             )
 
-        main_program = self._resolve_main_program(apollo, program_id, program)
-        if not isinstance(main_program, dict):
-            root_query = apollo.get("ROOT_QUERY") or {}
-            self.log.warning(
-                "CatchPlay share page has no resolvable program for "
-                f"{program_id}; apolloState keys: {list(apollo)[:40]}; "
-                f"ROOT_QUERY keys: {list(root_query)[:40]}"
-            )
-            raise ValueError(
-                f"Could not find program {program_id} in the share page data"
-            )
-        if main_program.get("type") == "MOVIE":
-            return Movies(
-                [
-                    Movie(
-                        id_=program_id,
-                        service=self.__class__,
-                        name=self._program_title(main_program),
-                        year=self._year(main_program.get("releaseYear")),
-                        language=self._language(main_program),
-                        data={"url": share_url},
-                    )
-                ]
-            )
+        main_ref = apollo["ROOT_QUERY"][
+            f'getMainProgram({{"id":"{program_id}"}})'
+        ]["__ref"]
+        main_program = apollo[main_ref]
         title = self._program_title(main_program)
         language = self._series_language(apollo, main_program)
 
-        child_nodes = [
-            apollo[child["__ref"]]
-            for child in main_program.get("children") or []
-            if isinstance(child, dict) and child.get("__ref") in apollo
-        ]
-        # If the resolved program is a season itself, its children are
-        # episodes rather than seasons.
-        if child_nodes and not any(node.get("children") for node in child_nodes):
-            seasons = [main_program]
-        else:
-            seasons = child_nodes
-
         episodes = []
         year: int | None = None
-        for season in seasons:
+        for season_ref in main_program.get("children") or []:
+            season_id = season_ref["__ref"]
+            season = apollo[season_id]
             season_number = self._season_number(season)
             if year is None:
                 year = self._year(
@@ -251,14 +219,6 @@ class CATCHPLAY(Service):
                         data={"url": share_url},
                     )
                 )
-        if not episodes:
-            root_query = apollo.get("ROOT_QUERY") or {}
-            self.log.warning(
-                "CatchPlay share page resolved a program with no episodes "
-                f"for {program_id}; main program keys: {list(main_program)}; "
-                f"apolloState keys: {list(apollo)[:40]}; "
-                f"ROOT_QUERY keys: {list(root_query)[:40]}"
-            )
         return Series(episodes)
 
     def get_tracks(self, title: Title_T) -> Tracks:
@@ -361,135 +321,6 @@ class CATCHPLAY(Service):
                     track.data["license"] = license_info
                 title.data["license"][track.id] = license_info
         return tracks
-
-    @staticmethod
-    def _resolve_main_program(
-        apollo: dict[str, Any], program_id: str, program: Any
-    ) -> dict[str, Any] | None:
-        """Resolve the main program from ROOT_QUERY references.
-
-        The exact getMainProgram({"id":"..."}) key is not stable across
-        page variants: argument formatting and extra arguments differ,
-        and some pages expose the program under a different query. Walk
-        every __ref under ROOT_QUERY and score the targets instead of
-        depending on one exact key. A candidate only counts when it is a
-        movie or carries episode structure (possibly via a parent
-        program), so a bare episode/related program is not mistaken for
-        the series and does not yield an empty title list.
-        """
-        # Parent map over Program entries: child ref -> parent ref.
-        parents: dict[str, str] = {}
-        for key, target in apollo.items():
-            if not isinstance(target, dict) or not key.startswith("Program:"):
-                continue
-            for child in target.get("children") or []:
-                if isinstance(child, dict) and isinstance(child.get("__ref"), str):
-                    parents.setdefault(child["__ref"], key)
-
-        def child_targets(target: dict[str, Any]) -> list[dict[str, Any]]:
-            result = []
-            for child in target.get("children") or []:
-                if isinstance(child, dict):
-                    node = apollo.get(child.get("__ref"))
-                    if isinstance(node, dict):
-                        result.append(node)
-            return result
-
-        def usable(target: dict[str, Any]) -> bool:
-            if target.get("type") == "MOVIE":
-                return True
-            children = child_targets(target)
-            if not children:
-                return False
-            # Main program -> seasons -> episodes, or a season itself.
-            return any(node.get("children") for node in children) or bool(
-                target.get("title")
-            )
-
-        def climb(ref: str) -> dict[str, Any] | None:
-            seen = set()
-            current = ref
-            while current in parents and current not in seen:
-                seen.add(current)
-                current = parents[current]
-            target = apollo.get(current)
-            return target if isinstance(target, dict) else None
-
-        candidates: list[tuple[int, str, dict[str, Any]]] = []
-
-        def consider(context: str, ref: Any) -> None:
-            if not isinstance(ref, str):
-                return
-            target = apollo.get(ref)
-            if not isinstance(target, dict):
-                return
-            score = 0
-            if program_id in context:
-                score += 100
-            if "getMainProgram" in context:
-                score += 50
-            elif "getProgram" in context:
-                score += 40
-            if target.get("children"):
-                score += 20
-            if target.get("type") in ("MOVIE", "SERIES"):
-                score += 10
-            if target.get("title"):
-                score += 5
-            if ref == f"Program:{program_id}":
-                score += 100
-            candidates.append((score, ref, target))
-
-        def walk(context: str, value: Any) -> None:
-            if isinstance(value, dict):
-                if "__ref" in value:
-                    consider(context, value.get("__ref"))
-                for key, item in value.items():
-                    walk(f"{context} {key}", item)
-            elif isinstance(value, list):
-                for item in value:
-                    walk(context, item)
-
-        root_query = apollo.get("ROOT_QUERY")
-        if isinstance(root_query, dict):
-            walk("ROOT_QUERY", root_query)
-
-        # Direct apolloState entries whose own id fields match, in case
-        # the entity key is not Program:<query id>.
-        for key, target in apollo.items():
-            if not isinstance(target, dict) or not key.startswith("Program:"):
-                continue
-            for field in ("id", "programId", "videoId"):
-                if str(target.get(field) or "") == program_id:
-                    candidates.append((120, key, target))
-                    break
-
-        if isinstance(program, dict):
-            candidates.append((90, f"Program:{program_id}", program))
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for score, ref, target in candidates:
-            if score <= 0:
-                continue
-            if usable(target):
-                return target
-            ancestor = climb(ref)
-            if ancestor is not None and usable(ancestor):
-                return ancestor
-
-        # Last resort: any Program entry shaped like a main program
-        # (children that themselves have children, with a real title).
-        mains = []
-        for key, target in apollo.items():
-            if not isinstance(target, dict) or not key.startswith("Program:"):
-                continue
-            children = child_targets(target)
-            title = target.get("title") or {}
-            if children and any(node.get("children") for node in children):
-                if isinstance(title, dict) and (title.get("eng") or title.get("zho")):
-                    mains.append(target)
-        if len(mains) == 1:
-            return mains[0]
-        return None
 
     @staticmethod
     def _program_title(program: dict[str, Any]) -> str:
