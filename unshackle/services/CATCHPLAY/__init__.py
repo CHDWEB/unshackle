@@ -188,21 +188,14 @@ class CATCHPLAY(Service):
                 ]
             )
 
-        root_query = apollo.get("ROOT_QUERY") or {}
-        main_ref_entry = root_query.get(
-            f'getMainProgram({{"id":"{program_id}"}})'
-        )
-        main_ref = (
-            main_ref_entry.get("__ref")
-            if isinstance(main_ref_entry, dict)
-            else None
-        )
-        main_program = apollo.get(main_ref) if main_ref else None
+        main_program = self._resolve_main_program(apollo, program_id, program)
         if not isinstance(main_program, dict):
-            # Fall back to the direct entry when it carries the series
-            # structure itself.
-            main_program = program if isinstance(program, dict) else None
-        if not isinstance(main_program, dict):
+            root_query = apollo.get("ROOT_QUERY") or {}
+            self.log.warning(
+                "CatchPlay share page has no resolvable program for "
+                f"{program_id}; apolloState keys: {list(apollo)[:40]}; "
+                f"ROOT_QUERY keys: {list(root_query)[:40]}"
+            )
             raise ValueError(
                 f"Could not find program {program_id} in the share page data"
             )
@@ -350,6 +343,75 @@ class CATCHPLAY(Service):
                     track.data["license"] = license_info
                 title.data["license"][track.id] = license_info
         return tracks
+
+    @staticmethod
+    def _resolve_main_program(
+        apollo: dict[str, Any], program_id: str, program: Any
+    ) -> dict[str, Any] | None:
+        """Resolve the main program from ROOT_QUERY references.
+
+        The exact getMainProgram({"id":"..."}) key is not stable across
+        page variants: argument formatting and extra arguments differ,
+        and some pages expose the program under a different query. Walk
+        every __ref under ROOT_QUERY and score the targets instead of
+        depending on one exact key.
+        """
+        candidates: list[tuple[int, dict[str, Any]]] = []
+
+        def consider(context: str, ref: Any) -> None:
+            if not isinstance(ref, str):
+                return
+            target = apollo.get(ref)
+            if not isinstance(target, dict):
+                return
+            score = 0
+            if program_id in context:
+                score += 100
+            if "getMainProgram" in context:
+                score += 50
+            elif "getProgram" in context:
+                score += 40
+            if target.get("children"):
+                score += 20
+            if target.get("type") in ("MOVIE", "SERIES"):
+                score += 10
+            if target.get("title"):
+                score += 5
+            if ref == f"Program:{program_id}":
+                score += 100
+            candidates.append((score, target))
+
+        def walk(context: str, value: Any) -> None:
+            if isinstance(value, dict):
+                if "__ref" in value:
+                    consider(context, value.get("__ref"))
+                for key, item in value.items():
+                    walk(f"{context} {key}", item)
+            elif isinstance(value, list):
+                for item in value:
+                    walk(context, item)
+
+        root_query = apollo.get("ROOT_QUERY")
+        if isinstance(root_query, dict):
+            walk("ROOT_QUERY", root_query)
+
+        # Direct apolloState entries whose own id fields match, in case
+        # the entity key is not Program:<query id>.
+        for key, target in apollo.items():
+            if not isinstance(target, dict) or not key.startswith("Program:"):
+                continue
+            for field in ("id", "programId", "videoId"):
+                if str(target.get(field) or "") == program_id:
+                    candidates.append((120, target))
+                    break
+
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            if candidates[0][0] > 0:
+                return candidates[0][1]
+        # Fall back to the direct entry when it carries the series
+        # structure itself.
+        return program if isinstance(program, dict) else None
 
     @staticmethod
     def _program_title(program: dict[str, Any]) -> str:
