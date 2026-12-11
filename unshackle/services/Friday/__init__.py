@@ -549,11 +549,14 @@ class Friday(Service):
     # Tracks
     # ------------------------------------------------------------------
     def _want_4k(self) -> bool:
-        try:
-            if int(self.quality or 0) >= 2160:
-                return True
-        except (TypeError, ValueError):
-            pass
+        # unshackle's --quality is a list of heights; vt-new's was a scalar.
+        qualities = self.quality if isinstance(self.quality, (list, tuple)) else [self.quality]
+        for quality in qualities:
+            try:
+                if int(quality or 0) >= 2160:
+                    return True
+            except (TypeError, ValueError):
+                continue
         if Video.Codec.HEVC in (self.track_request.codecs or []):
             return True
         return any(range_ != Video.Range.SDR for range_ in (self.track_request.ranges or []))
