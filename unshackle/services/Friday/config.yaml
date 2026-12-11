@@ -1,0 +1,48 @@
+# Config for the Friday service.
+# Access in code as self.config["endpoints"]["..."]; never hardcode URLs in code.
+# Endpoints, languages and client headers come from vt-new's
+# vinetrimmer/config/Friday.toml and friday.py. They are public client
+# constants, not user secrets: credentials come from unshackle.yaml and
+# cookies from Cookies/Friday.txt.
+
+web_user_agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.6045.160 Safari/537.36
+endpoints:
+  member: https://video.friday.tw/api2/member/get
+  content: https://video.friday.tw/api2/content/get
+  episode_list: https://video.friday.tw/api2/episode/list
+  common_js: https://video.friday.tw/js/common.js
+  check_account: https://login2.fetnet.net/api/auth/checkAccount
+  signin: https://login2.fetnet.net/api/auth/signin
+  device_list: https://video.friday.tw/api2/device/list
+  device_cancel: https://video.friday.tw/api2/device/cancelv2
+  token: https://vbmspxy.video.friday.tw/apiv2/token/getv2
+  config: https://vbmspxy.video.friday.tw/apiv2/config/get
+  streaming: https://vbmspxy.video.friday.tw/apiv2/streaming/get
+  license: https://drms.ascentac.com/KrbLIGmc7IbqY4pHDWTzQu/drms/v1/wv.rest?token={token}&deviceID={device_id}&p=KrbLIGmc7IbqY4pHDWTzQu
+languages:
+  default: zh-Hant
+  中國: zh-Hans
+  台灣: zh-Hant
+  香港: yue
+  韓國: ko
+  日本: ja
+  美國: en
+  泰國: th
+  法國: fr
+client:
+  tv_headers:
+    FET-Token: 5477830_TV_Model1_Token
+    Platform: TV_Model1
+    Version: '135'
+    Model: SHIELD Android TV
+    User-Agent: Android-30
+    UDID: e11fdc5468493da4
+    Client-Id: ''
+    Device-Token: ''
+  android_tv_headers:
+    Referer: https://video.friday.tw/
+    User-Agent: Dalvik/2.1.0 (Linux; U; Android 12; BRAVIA 4K GB ATV3 Build/STD53.1-14)
+    Platform: android_tv
+    Model: BRAVIA 4K GB ATV3
+    Version: '203'
+    X-Requested-With: tw.com.gamer.android.video
