@@ -60,6 +60,8 @@ class Friday(Service):
     ALIASES = ("friDay",)
     GEOFENCE = ("TW",)
     AUTH_METHODS = ("cookies", "credentials")
+    # FETnet uses both names for the same six-digit image CAPTCHA.
+    CAPTCHA_ERRORS = frozenset({"needCaptcha", "OTP_REQUIRED"})
     TITLE_RE = r"(?:video\.friday\.tw/)?(?P<content_type>drama|anime|movie|show)/detail/(?P<title_id>\d+)"
 
     @staticmethod
@@ -261,7 +263,7 @@ class Friday(Service):
                 "rememberMe": "true",
             },
         ).json()
-        if signin.get("error") == "needCaptcha":
+        if signin.get("error") in self.CAPTCHA_ERRORS:
             signin = self._signin_with_captcha(headers, credential, encrypted_password)
         if signin.get("error") == "Bad credentials":
             raise OSError("friDay password is incorrect.")
@@ -322,7 +324,7 @@ class Friday(Service):
             )
             response.raise_for_status()
             result: dict[str, Any] = response.json()
-            if result.get("error") != "needCaptcha":
+            if result.get("error") not in self.CAPTCHA_ERRORS:
                 return result
             self.log.warning(f" - rejected CAPTCHA on attempt {attempt + 1}/3")
 
