@@ -121,36 +121,17 @@ class Friday(Service):
     def _web_headers(self) -> dict[str, str]:
         return {"User-Agent": str(self.config.get("web_user_agent", "Mozilla/5.0"))}
 
-    def _absorb_cookies(self, response: Any) -> None:
-        """Store cookies a response set, so later lookups can find them.
-
-        The framework session only tracks cookies it was given; a
-        server-set cookie (code_challenge, XSRF-TOKEN, did/uid) would
-        otherwise be invisible to ``session.cookies.get``.
-        """
-        host = urlparse(str(getattr(response, "url", ""))).hostname or ""
-        try:
-            server_cookies = list(response.cookies)
-        except Exception:
-            return
-        for cookie in server_cookies:
-            name = getattr(cookie, "name", None)
-            value = getattr(cookie, "value", None)
-            if not name or value is None:
-                continue
-            domain = getattr(cookie, "domain", None) or host
-            path = getattr(cookie, "path", None) or "/"
-            self.session.cookies.set(str(name), str(value), domain=str(domain), path=str(path))
-
     def _cookie_value(self, name: str) -> str | None:
-        for domain in ("video.friday.tw", ".video.friday.tw", None):
-            try:
-                value = self.session.cookies.get(name, domain=domain)
-            except Exception:
-                value = None
+        # As in vt-new: prefer the video host's cookie, then any host's.
+        # The requests session jar already stores server-set cookies.
+        try:
+            value = self.session.cookies.get(name, domain="video.friday.tw")
             if value:
                 return str(value)
-        return None
+        except Exception:
+            pass
+        value = self.session.cookies.get(name)
+        return str(value) if value else None
 
     def _get_device_id(self) -> str:
         device_id = self._cookie_value("did") or self._cookie_value("uid")
@@ -197,7 +178,6 @@ class Friday(Service):
             params={"_": str(int(time.time() * 1000))},
             allow_redirects=False,
         )
-        self._absorb_cookies(member)
         if self._is_member_response_ok(member):
             return
 
@@ -218,8 +198,7 @@ class Friday(Service):
 
     def _login_web(self, headers: dict[str, str], credential: Credential) -> None:
         self.session.cookies.clear()
-        home = self.session.get(url="https://video.friday.tw/", headers=headers)
-        self._absorb_cookies(home)
+        self.session.get(url="https://video.friday.tw/", headers=headers)
 
         common_js = self.session.get(url=self.config["endpoints"]["common_js"], headers=headers).text
         redirect_index = common_js.find("window.location.href")
@@ -229,10 +208,9 @@ class Friday(Service):
 
         login_url = self._build_login_url(common_js)
         self.session.cookies.set("ISAMOriginalURL", login_url, domain="login2.fetnet.net", path="/")
-        login_page = self.session.get(url=login_url, headers=headers)
-        self._absorb_cookies(login_page)
+        self.session.get(url=login_url, headers=headers)
 
-        xsrf_token = self._cookie_value("XSRF-TOKEN")
+        xsrf_token = self.session.cookies.get("XSRF-TOKEN")
         if xsrf_token:
             headers = {**headers, "X-XSRF-TOKEN": xsrf_token}
 
@@ -272,8 +250,8 @@ class Friday(Service):
         if "location" not in signin:
             raise OSError(f"friDay signin did not return a location: {signin}")
 
-        self._absorb_cookies(self.session.get(url=signin["location"], headers=headers))
-        self._absorb_cookies(self.session.get(url=login_url, headers=headers))
+        self.session.get(url=signin["location"], headers=headers)
+        self.session.get(url=login_url, headers=headers)
         try:
             self.session.cookies.clear("login2.fetnet.net", "/", "ISAMOriginalURL")
         except KeyError:
@@ -286,7 +264,6 @@ class Friday(Service):
             params={"_": str(int(time.time() * 1000))},
             allow_redirects=False,
         )
-        self._absorb_cookies(member)
         if not self._is_member_response_ok(member):
             raise OSError("friDay web login completed but member verification still failed.")
 
@@ -322,16 +299,24 @@ class Friday(Service):
                     "captcha": answer,
                 },
             )
-            response.raise_for_status()
-            result: dict[str, Any] = response.json()
+            try:
+                result = response.json()
+            except ValueError:
+                response.raise_for_status()
+                raise OSError(f"friDay signin returned a non-JSON response: {response.text[:200]}") from None
+            if not isinstance(result, dict):
+                raise OSError(f"friDay signin returned an unexpected response: {result!r}")
             if result.get("error") not in self.CAPTCHA_ERRORS:
                 return result
-            self.log.warning(f" - rejected CAPTCHA on attempt {attempt + 1}/3")
+            self.log.warning(
+                f" - rejected CAPTCHA on attempt {attempt + 1}/3 "
+                f"(HTTP {response.status_code}, error={result.get('error')})"
+            )
 
         raise OSError("CAPTCHA failed after three attempts.")
 
     def _build_login_url(self, common_js: str) -> str:
-        code_challenge = self._cookie_value("code_challenge")
+        code_challenge = self.session.cookies.get("code_challenge")
         if not code_challenge:
             raise OSError("friDay login did not provide code_challenge cookie.")
 
@@ -398,7 +383,7 @@ class Friday(Service):
             headers=headers,
             params={"deviceId": device_id, "_": str(int(time.time() * 1000))},
         )
-        self._absorb_cookies(self.session.get(url="https://video.friday.tw/", headers=headers))
+        self.session.get(url="https://video.friday.tw/", headers=headers)
 
     # ------------------------------------------------------------------
     # Titles
